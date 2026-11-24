@@ -1046,13 +1046,15 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
             // the floating HUD: the game's own HUD sprites in a few groups hanging over the far
             // edge, at its depth, each group turned to face the seated head (like a scoreboard over
-            // a diorama). Crops are in 3DS pixels: the top screen's corner counters and, from the
-            // lower screen's course strip, the Star Medals with the reserve item, and the lives.
+            // a diorama). Crops are in 3DS pixels: the top screen's corner counters where their
+            // draws are this frame and, from the lower screen's course strip (laid out by
+            // course_hud_gpu.inc), the Star Medals with the reserve item, and the lives.
             struct Crop {
                 double x, y, w, h;
                 bool strip;
             };
-            const Crop coins{0, 0, 84, 34, false}, timer{300, 0, 100, 34, false};
+            const Crop coins{info.hud_left[0], info.hud_left[1], info.hud_left[2], info.hud_left[3], false};
+            const Crop timer{info.hud_right[0], info.hud_right[1], info.hud_right[2], info.hud_right[3], false};
             const Crop medals{0, 0, 134, 40, true}, lives{140, 0, 78, 40, true};
             const double s = 0.00125 * h_scale; // metres per 3DS pixel
             const double top_y = t_height + h_height, z = -t_dist - t_size / 2 - h_distance;
@@ -1060,15 +1062,16 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             // one group: its quads stacked downward from its top edge, centred on x
             auto group = [&](double cx, std::initializer_list<Crop> crops, double align) {
                 double gh = 0, gw = 0;
+                auto shown = [&](const Crop &c) { return c.w > 0 && (!c.strip || info.hud_strip); };
                 for (const Crop &c : crops)
-                    if (!c.strip || info.hud_strip) gh += c.h * s, gw = std::max(gw, c.w * s);
+                    if (shown(c)) gh += c.h * s, gw = std::max(gw, c.w * s);
                 if (gh <= 0) return;
                 const double cy = top_y - gh / 2;
                 const double face = std::atan2(cx, -z), lean = std::atan2(-cy, std::hypot(cx, z));
                 const M4 frame = mul(translate(cx, cy, z), mul(rot_y(-face), rot_x(-lean)));
                 double y = gh / 2;
                 for (const Crop &c : crops) {
-                    if (c.strip && !info.hud_strip) continue;
+                    if (!shown(c)) continue;
                     const double w = c.w * s, h = c.h * s, x = align * (gw - w) / 2;
                     to_float(mul(pv, mul(frame, mul(translate(x, y - h / 2, 0), scale(w, h, 1)))), panels[np].mvp);
                     const double oy = c.strip ? pica::gpu::HUD_TOP_H : 0, k = pica::gpu::HUD_SCALE;
@@ -1216,6 +1219,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
             double(xr.diag_pos[0]),
             double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
+        LOG("[vr-dump] %s: hud strip %d, coins crop %.0f %.0f %.0fx%.0f, timer crop %.0f %.0f %.0fx%.0f", dump,
+            int(info.hud_strip), double(info.hud_left[0]), double(info.hud_left[1]), double(info.hud_left[2]),
+            double(info.hud_left[3]), double(info.hud_right[0]), double(info.hud_right[1]), double(info.hud_right[2]),
+            double(info.hud_right[3]));
         if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
     }
     return true;

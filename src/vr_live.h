@@ -23,6 +23,9 @@ struct VrLiveInfo {
     SDL_GPUTexture *hud_tex = nullptr;
     uint32_t hud_w = 0, hud_h = 0;
     bool hud_strip = false; // the course strip is in it
+    // where the top screen's corner counters are in it (coins left, timer right): x, y, w, h in
+    // 3DS pixels of the upright top screen, w 0 when the counter isn't drawn
+    float hud_left[4] = {}, hud_right[4] = {};
 };
 
 inline constexpr int HUD_SCALE = 3;

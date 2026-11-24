@@ -88,6 +88,7 @@ struct LiveDraw {
     uint8_t src = 0;                // where its camera came from: 1 its walk, 2 the jump's, 3 the last walk
     float feat[5] = {};             // its first vertices: w min and max, NDC x, y, z centroid (diagnostics)
     float place[6] = {};            // world, from the camera: centroid x y z, mean, least and most distance
+    float ndc[4] = {};              // HUD and overlay draws: their x and y extent in the target's NDC
 };
 
 struct Frame {
@@ -204,6 +205,11 @@ void give_verts(std::vector<GpuVertex> &v) {
 std::string live_file;
 bool live_now = true;
 uint64_t live_checked = 0;
+// the newest course strip, taken at the lower screen's transfer that published it. With
+// game_frames 30 the skipped frame's lower transfer publishes none a moment later (nothing was
+// drawn), before the headset gets to read it, so the strip is held here instead.
+std::atomic<SDL_GPUTexture *> strip_pub{nullptr};
+std::atomic<int64_t> strip_pub_at{0};
 // SM3DL_VR_OVERLAY=0: keep the no-depth-test perspective draws on the table (to compare)
 int overlay_rule = [] {
     const char *e = std::getenv("SM3DL_VR_OVERLAY");
@@ -277,6 +283,12 @@ void vrl_end_draw(bool pushed) {
     for (uint32_t i = 0; i < std::min<uint32_t>(d.count, 6) && flat; i++)
         flat = std::fabs(f.verts[d.first + i].pos[3] - 1.0f) < 1e-4f;
     if (flat) d.kind = vrl::HUD;
+    // the lower screen is a view of the same 400-row target, so its draws come along with the
+    // top's: they're neither the table nor the top screen's HUD (the course strip has its parts)
+    if (r.color && std::fabs(r.viewport.h - float(frontend::BOTTOM_WIDTH * r.color->scale)) < 0.5f) {
+        f.verts.resize(d.first);
+        return;
+    }
     {
         float wmin = 1e30f, wmax = -1e30f, cx = 0, cy = 0, cz = 0;
         const uint32_t n = std::min<uint32_t>(d.count, 16);
@@ -291,6 +303,16 @@ void vrl_end_draw(bool pushed) {
     // carry a perspective P but aren't world geometry) and screen fades, not part of the table
     if (d.kind == vrl::WORLD && vrl::overlay_rule && !(d.key.has_depth && d.key.depth_test && d.key.depth_func != 1))
         d.kind = vrl::OVERLAY;
+    if (d.kind == vrl::HUD || d.kind == vrl::OVERLAY) {
+        // where it sits on the screen, for the floating HUD's crops
+        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+        for (uint32_t i = 0; i < d.count; i++) {
+            const float *q = f.verts[d.first + i].pos;
+            if (q[3] <= 0) continue;
+            for (int k = 0; k < 2; k++) lo[k] = std::min(lo[k], q[k] / q[3]), hi[k] = std::max(hi[k], q[k] / q[3]);
+        }
+        d.ndc[0] = lo[0], d.ndc[1] = lo[1], d.ndc[2] = hi[0], d.ndc[3] = hi[1];
+    }
     if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
         // where it is from the camera, over up to 16 of its vertices (this runs on the command
         // thread for every draw, so it stays small)
@@ -484,6 +506,11 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
 void vrl_lcd(uint32_t out, bool land_top, bool land_bottom) {
     if (land_top) vrl::lcd_top = out;
     if (land_bottom) vrl::lcd_bottom = out;
+    if (land_bottom && vrl::on.load(std::memory_order_relaxed))
+        if (SDL_GPUTexture *strip = course_hud_frame()) {
+            vrl::strip_pub.store(strip, std::memory_order_release);
+            vrl::strip_pub_at.store(now_ns(), std::memory_order_release);
+        }
 }
 
 // ---- the headset side (src/vr_xr.cpp's thread) ----
@@ -603,10 +630,13 @@ SDL_GPUTexture *hud_tex = nullptr, *hud_depth = nullptr;
 uint32_t hud_w = 0, hud_h = 0;
 uint64_t hud_serial = 0;
 bool hud_has_strip = false;
-SDL_GPUTexture *strip_last = nullptr; // the course strip, held over frames that don't publish one
-int64_t strip_at = 0;
+float hud_left[4] = {}, hud_right[4] = {}; // the corner counters' crops (x, y, w, h; w 0: none)
 SDL_GPUSampler *hud_sampler = nullptr; // trilinear: the panels are seen smaller than their texels
 int hud_rot = 1; // quarter turns from the rotated top target to an upright HUD
+const double hud_rot_m[4][16] = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                                 {0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                                 {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                                 {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
 struct EyeStats {
     uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0;
 } stats;
@@ -721,12 +751,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         double e[16];
         if (d.kind == HUD || hud) {
             // the rotated top target to an upright picture: quarter turns in clip space
-            static const double R[4][16] = {
-                {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
-                {0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
-                {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
-                {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
-            std::memcpy(e, R[hud_rot], sizeof e);
+            std::memcpy(e, hud_rot_m[hud_rot], sizeof e);
         } else {
             mat4_mul(d.kind == SKY || d.kind == BACKDROP ? sky : world, d.w, e);
         }
@@ -852,11 +877,43 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
             if (!vrl::hud_tex) LOG("vr: hud atlas: %s", SDL_GetError());
         }
         // the strip publishes only on lower-screen frames that drew it: hold the last for a moment
-        SDL_GPUTexture *strip = course_hud_frame();
-        const int64_t t = now_ns();
-        if (strip) vrl::strip_last = strip, vrl::strip_at = t;
-        else if (t - vrl::strip_at > 300000000) vrl::strip_last = nullptr;
-        strip = vrl::strip_last;
+        SDL_GPUTexture *strip = vrl::strip_pub.load(std::memory_order_acquire);
+        if (now_ns() - vrl::strip_pub_at.load(std::memory_order_acquire) > 300000000) strip = nullptr;
+        // the corner counters' crops, from where their draws are (upright, in 3DS pixels): a
+        // counter hides and shows, and its digits take more or less room. The counters are
+        // overlay draws (the 2D ones are fades and edge strips); small ones near the top only,
+        // so something in mid-screen doesn't stretch a group.
+        float rects[2][4] = {{1e30f, 1e30f, -1e30f, -1e30f}, {1e30f, 1e30f, -1e30f, -1e30f}};
+        for (const vrl::LiveDraw &d : f.draws) {
+            if (d.kind != vrl::OVERLAY) continue;
+            float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+            for (int c = 0; c < 4; c++) {
+                // the atlas pass's quarter turn (draw_list), then NDC to upright 3DS pixels
+                const double *m = vrl::hud_rot_m[vrl::hud_rot];
+                const double x = d.ndc[c & 1 ? 2 : 0], y = d.ndc[c & 2 ? 3 : 1];
+                const double ux = m[0] * x + m[1] * y, uy = m[4] * x + m[5] * y;
+                const float px = float((ux + 1) / 2 * HUD_TOP_W), py = float((1 - uy) / 2 * HUD_TOP_H);
+                lo[0] = std::min(lo[0], px), lo[1] = std::min(lo[1], py);
+                hi[0] = std::max(hi[0], px), hi[1] = std::max(hi[1], py);
+            }
+            if (hi[0] - lo[0] > HUD_TOP_W / 2 || hi[1] - lo[1] > HUD_TOP_H / 2 || (lo[1] + hi[1]) / 2 > 60) continue;
+            float *r = rects[(lo[0] + hi[0]) / 2 < HUD_TOP_W / 2 ? 0 : 1];
+            r[0] = std::min(r[0], lo[0]), r[1] = std::min(r[1], lo[1]);
+            r[2] = std::max(r[2], hi[0]), r[3] = std::max(r[3], hi[1]);
+        }
+        for (int s = 0; s < 2; s++) {
+            float *out = s ? vrl::hud_right : vrl::hud_left;
+            const float *r = rects[s];
+            if (r[2] <= r[0]) {
+                out[2] = out[3] = 0;
+                continue;
+            }
+            // a pixel's margin for the filtering, inside the screen
+            const float x0 = std::max(0.0f, std::floor(r[0]) - 1), y0 = std::max(0.0f, std::floor(r[1]) - 1);
+            const float x1 = std::min(float(HUD_TOP_W), std::ceil(r[2]) + 1);
+            const float y1 = std::min(float(HUD_TOP_H), std::ceil(r[3]) + 1);
+            out[0] = x0, out[1] = y0, out[2] = x1 - x0, out[3] = y1 - y0;
+        }
         if (vrl::hud_tex) {
             SDL_GPUColorTargetInfo ct{};
             ct.texture = vrl::hud_tex, ct.clear_color = {0, 0, 0, 0};
@@ -872,6 +929,8 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
                 // along the strip and its columns up it, so the unit quad takes a quarter turn
                 SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
                 SDL_SetGPUViewport(pass, &vp);
+                SDL_Rect sc{0, 0, int(w), int(h)}; // draw_list left it at the top screen's rows
+                SDL_SetGPUScissor(pass, &sc);
                 SDL_BindGPUGraphicsPipeline(pass, vrl::panel_pipe);
                 const float sw = 2.0f * HUD_STRIP_W * HUD_SCALE / w, sh = 2.0f * HUD_STRIP_H * HUD_SCALE / h;
                 const float cx = -1 + sw / 2, cy = -1 + sh / 2;
@@ -901,6 +960,8 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     info.hud_tex = hud_on ? vrl::hud_tex : nullptr;
     info.hud_w = vrl::hud_w, info.hud_h = vrl::hud_h;
     info.hud_strip = vrl::hud_has_strip;
+    std::memcpy(info.hud_left, vrl::hud_left, sizeof info.hud_left);
+    std::memcpy(info.hud_right, vrl::hud_right, sizeof info.hud_right);
     return info;
 }
 
