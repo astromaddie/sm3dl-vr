@@ -156,7 +156,7 @@ sample)
     ours
     seconds="${2:-10}"
     mkdir -p "$out"
-    pid=$(remote "pgrep -f '$binary' | head -1")
+    pid=$(remote "pgrep -f '^/home/steamos/$binary'")
     [[ -n "$pid" ]] || { echo "the game isn't running" >&2; exit 1; }
     remote "top -H -b -d $seconds -n 2 -p $pid | awk '/^top -/{n++} n==2' | head -40" > "$out/threads.txt"
     remote "cat /proc/$pid/status | grep -E 'VmRSS|Threads'; cat /proc/$pid/task/*/stat | awk '{print \$2, \$39}' | sort | uniq -c | sort -rn | head -20" > "$out/placement.txt" || true
