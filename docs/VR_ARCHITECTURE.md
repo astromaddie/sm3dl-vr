@@ -309,3 +309,7 @@ What would make it fit, best first:
 - Fixed foveation. Adreno has fragment density maps, but SDL_GPU doesn't expose them, so it'd be a Vulkan-level patch under SDL. At a typical 30 to 50% fewer shaded pixels it buys about one step in the table above, not panel resolution.
 
 I'd measure the replay itself next (two eyes at 760 square on the Frame, through the same trace), since the overdraw of the table view is the biggest unknown here.
+
+## Eye budget decision (2026-11-24)
+
+From the variant numbers the Frame fits about 760 px square eyes at 120 Hz, 890 at 90, or 1,120 at 60. I picked the last: eyes drawn at 60 Hz at about 1,120 px, with the compositor reprojecting to 120. The first headset build measures the real replay cost and sets the eye size from it.
