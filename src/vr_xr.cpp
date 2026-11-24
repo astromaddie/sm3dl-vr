@@ -68,6 +68,7 @@ void xr_before_device() {}
 void xr_start(SDL_GPUDevice *) {}
 bool xr_input(frontend::Input &) { return false; }
 void xr_hold_game() {}
+int xr_game_frames() { return 60; }
 #else
 
 namespace {
@@ -86,6 +87,7 @@ struct Settings {
     float table_yaw = 0;         // degrees, on top of the game camera's heading
     int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
     int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
+    int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
     int snap_angle = 30;
     int hud_panel = 1;           // 1: the top screen as a small monitor at the table's far edge;
                                  // 2: only the HUD's 2D draws (not working yet); 0: none
@@ -96,7 +98,7 @@ std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_ceiling", "table_edge",
-                      "table_yaw", "eye_size", "eye_rate", "snap_angle", "hud_panel"};
+                      "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_panel"};
 
 void set_key(const std::string &k, const std::string &v) {
     float f = std::strtof(v.c_str(), nullptr);
@@ -110,6 +112,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "table_yaw") cfg.table_yaw = std::fmod(f, 360.0f);
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
+    else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
     else if (k == "hud_panel") cfg.hud_panel = std::clamp(int(f), 0, 2);
 }
@@ -125,6 +128,7 @@ std::string get_key(const std::string &k) {
     else if (k == "table_yaw") std::snprintf(b, sizeof b, "%.1f", cfg.table_yaw);
     else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
+    else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
     else if (k == "hud_panel") std::snprintf(b, sizeof b, "%d", int(cfg.hud_panel));
     else b[0] = 0;
@@ -961,6 +965,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
         t_ceiling = cfg.table_ceiling, t_edge = cfg.table_edge;
     }
+    if (dump && std::strstr(dump, "noedge")) t_edge = 0; // diagnostic views of the whole level
     // the table's sides and floor as play-space planes (inside >= 0), then in world space
     double edges[24] = {};
     {
@@ -1025,10 +1030,12 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         const uint32_t hud_w = cfg.hud_panel == 2 ? info.hud_w : uint32_t(lw), hud_h = cfg.hud_panel == 2 ? info.hud_h : uint32_t(lh);
         if (xr.course && hud && hud_w) {
             // a small panel standing at the table's far edge, turned to face you, tilted back a little
-            const double pw = 0.42, ph = pw * hud_h / hud_w;
-            double cx = 0, cz = -t_dist - t_size / 2 - 0.08, cy = t_height + 0.05 + ph / 2;
+            // a small screen standing on the far edge's rim, leaning back to face the seated head
+            const double pw = 0.24, ph = pw * hud_h / hud_w, lean = 0.46;
+            double cx = 0, cz = -t_dist - t_size / 2 - 0.025, cy = t_height + 0.005 + ph / 2 * std::cos(lean);
             double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
-            M4 model = mul(translate(cx, cy, cz), mul(rot_y(-face), mul(rot_x(-0.17), scale(pw, ph, 1))));
+            M4 model = mul(translate(cx, cy, cz - ph / 2 * std::sin(lean)),
+                           mul(rot_y(-face), mul(rot_x(-lean), scale(pw, ph, 1))));
             to_float(mul(pv, model), panels[np].mvp);
             panels[np].tex = hud;
             panels[np].min_alpha = cfg.hud_panel == 2 ? 0.55f : 1.0f;
@@ -1342,6 +1349,8 @@ bool xr_input(frontend::Input &in) {
     xr.pad.reserve = false;
     return reserve;
 }
+
+int xr_game_frames() { return xr.active ? cfg.game_frames : 60; }
 
 void xr_hold_game() {
     if (!xr.active || xr.force) return;

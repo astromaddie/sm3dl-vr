@@ -309,6 +309,8 @@ The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built w
 
 Frames are missed in the windows with an eye dump (each one waits on a fence) and while the replay builds its first pipelines, about 85 ms each on a worker.
 
+In VR the game draws 30 frames a second (`game_frames`), which holds 29.9 logic updates a second standing and running in 1-1 with the eyes at 1728 and 90 Hz. Drawing all 60 left it at 20 to 28, slow motion; the measurements and how the skip works are in VR_ARCHITECTURE.md (Game frames in VR).
+
 Two things from the first build's profile:
 
 - Upload. Each new guest frame's vertices go up once, about 9 MB, so at 60 guest frames that's about 550 to 700 MB a second whatever the headset rate (the `upload=` field counts 10 s). It's the raw triangles before the CPU cull at 96 bytes a vertex, which the eyes need for their own culling. The upload now reuses one cycled transfer buffer instead of making a 9 MB one per frame. Shrinking it further means a smaller vertex format for the replay, which I've left.

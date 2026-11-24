@@ -52,6 +52,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,7 @@ void vr_hid_pump(); // hid.cpp (VR builds): one pad sample now, from vr_hid_scri
 
 namespace sm3dl_vr {
 void xr_hold_game(); // src/vr_xr.cpp: returns once the game may run (the headset isn't in standby)
+int xr_game_frames(); // src/vr_xr.cpp: 30 or 60 guest frames drawn a second while the headset is on
 }
 
 namespace sm3dl_vr {
@@ -745,4 +747,49 @@ bool real_camera(float out[9], float cap[9]) {
 float capture_fov() { return wide.fov; }
 // the game's own projection scale (cot of half its vertical field of view) at the last swap
 float game_cot() { return last_cot; }
+} // namespace sm3dl_vr
+
+namespace sm3dl_vr {
+// Game frames in VR. The 60 fps patch runs the logic tick on every other dispatch and draws a top
+// frame every dispatch, the one in between from blended matrices. In VR the eyes redraw the newest
+// frame at the headset's rate anyway, and drawing 60 a second left the command thread no time: in
+// 1-1 the game fell to about 40 dispatches and 20 logic updates a second. With game_frames 30 every
+// other top frame is drawn: the GX work up to the next top display transfer alternates between
+// drawn and skipped. A skipped frame's command lists are acknowledged without drawing and its
+// memory fills (target clears) are left out, so its top transfer copies the last drawn frame again.
+// The guest gets its interrupts as before, and logic doesn't read what the GPU draws in a course.
+// Counting frames on the GX stream rather than reading the dispatch and logic counters keeps each
+// frame whole: the command threads run behind the game thread, so a counter read there can land
+// in the next dispatch.
+namespace {
+std::mutex frames_lock;
+bool skipping = false;
+uint64_t frames_drawn = 0, frames_skipped = 0;
+auto frames_since = std::chrono::steady_clock::now();
+} // namespace
+
+// pica::run_command_list and the GSP's memory fill (tools/vr_runtime.py): leave this one out?
+bool skip_list() {
+    if (xr_game_frames() != 30) return false;
+    std::lock_guard lk(frames_lock);
+    return skipping;
+}
+
+// the GSP's display transfer, after it ran: a top frame ends here
+void frame_transfer(uint32_t out_height) {
+    if (out_height != 400) return;
+    std::lock_guard lk(frames_lock);
+    if (xr_game_frames() != 30) {
+        skipping = false;
+        return;
+    }
+    (skipping ? frames_skipped : frames_drawn)++;
+    skipping = !skipping;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - frames_since > std::chrono::seconds(10)) {
+        LOG("vr: game frames 30: %llu top frames drawn, %llu skipped in 10 s", (unsigned long long)frames_drawn,
+            (unsigned long long)frames_skipped);
+        frames_drawn = frames_skipped = 0, frames_since = now;
+    }
+}
 } // namespace sm3dl_vr

@@ -105,7 +105,11 @@ def vr_pica(source):
     source = replace_once(source, '        if (jump < 0) return;\n',
                           '        if (jump < 0) return;\n        if (gpu::active()) gpu::vr_cache_jump_from(gpu::vr_cmd_word);\n')
     source = replace_once(source, 'namespace pica {', 'namespace sm3dl_vr { // src/vr_camera.cpp\nextern bool probe_on;\n'
-                          'void probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\n}\n\nnamespace pica {')
+                          'void probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\nbool skip_list();\n}\n\nnamespace pica {')
+    # VR at 30 game frames: the lists of the dispatch between logic ticks aren't drawn (vr_camera.cpp)
+    source = replace_once(source, 'void run_command_list(uint32_t addr, uint32_t size) {\n',
+                          'void run_command_list(uint32_t addr, uint32_t size) {\n'
+                          '    if (sm3dl_vr::skip_list()) return;\n')
     return replace_once(
         source,
         '        return shade(attrs, map, compiled);\n    };\n    if (n >= 512 && !indexed) {',
@@ -212,7 +216,26 @@ def vr_sdl(source):
                         '            reserve_tap.apply(in, pica::course_reserve_ready(), SDL_GetTicks());\n')
 
 
+def vr_gsp(source):
+    # VR at 30 game frames (vr_camera.cpp): every other top frame is drawn. A skipped frame doesn't
+    # clear its targets either, so its top transfer copies the last drawn frame again, and the top
+    # transfer is where a frame ends
+    source = replace_once(source, 'namespace hle {\n',
+                          'namespace sm3dl_vr {\nbool skip_list();\nvoid frame_transfer(uint32_t out_height);\n}\n\nnamespace hle {\n')
+    source = replace_once(source, '            pica::display_transfer(c[1], c[2], c[3], c[4], c[5]);\n',
+                          '            pica::display_transfer(c[1], c[2], c[3], c[4], c[5]);\n'
+                          '            sm3dl_vr::frame_transfer(c[4] >> 16);\n')
+    fills = ('            memory_fill(c[1], c[2], c[3], c[7] & 0xFFFF);\n'
+             '            memory_fill(c[4], c[5], c[6], c[7] >> 16);\n'
+             '            pica::wide_memory_filled(c[1], c[3]);\n'
+             '            pica::wide_memory_filled(c[4], c[6]);\n'
+             '            pica::gpu::memory_fill(c[1], c[3], c[2], c[7] & 0xFFFF);\n'
+             '            pica::gpu::memory_fill(c[4], c[6], c[5], c[7] >> 16);\n')
+    return replace_once(source, fills, '            if (!sm3dl_vr::skip_list()) {\n' + fills + '            }\n')
+
+
 def apply(src, edit):
+    edit(src / 'hle/gsp.cpp', vr_gsp)
     edit(src / 'log.cpp', vr_log)
     edit(src / 'video/gpu/gpu.cpp', vr_gpu)
     edit(src / 'video/gpu/gpu.h', vr_gpu_header)

@@ -62,8 +62,8 @@ void lut_give(SDL_GPUTexture *t) {
 
 // OVERLAY: a perspective draw over the finished scene with no depth test (the course's 3D HUD
 // counters, screen fades). Kept in the frame for the dumps, never drawn on the table.
-// BACKDROP: everything more than 30,000 units from the camera (the sky dome, the backdrop hills,
-// distant birds). Left out of the eyes, which get a fill of the game's sky colour instead.
+// BACKDROP: far scenery more than 30,000 units out that isn't the sky dome around the camera
+// (the backdrop hills, distant clouds and birds). Left out of the eyes.
 enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3, OVERLAY = 4, BACKDROP = 5 };
 
 struct LiveDraw {
@@ -279,7 +279,7 @@ void vrl_end_draw(bool pushed) {
     if (flat) d.kind = vrl::HUD;
     {
         float wmin = 1e30f, wmax = -1e30f, cx = 0, cy = 0, cz = 0;
-        const uint32_t n = std::min<uint32_t>(d.count, 64);
+        const uint32_t n = std::min<uint32_t>(d.count, 16);
         for (uint32_t i = 0; i < n; i++) {
             const float *q = f.verts[d.first + i].pos;
             wmin = std::min(wmin, q[3]), wmax = std::max(wmax, q[3]);
@@ -292,10 +292,11 @@ void vrl_end_draw(bool pushed) {
     if (d.kind == vrl::WORLD && vrl::overlay_rule && !(d.key.has_depth && d.key.depth_test && d.key.depth_func != 1))
         d.kind = vrl::OVERLAY;
     if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
-        // where it is from the camera, over up to 256 of its vertices
+        // where it is from the camera, over up to 16 of its vertices (this runs on the command
+        // thread for every draw, so it stays small)
         const float *cam = vrl::walk_pau;
         double sx = 0, sy = 0, sz = 0, sum = 0, lo = 1e30, hi = 0;
-        const uint32_t n = std::min<uint32_t>(d.count, 256), step = std::max<uint32_t>(1, d.count / n);
+        const uint32_t n = std::min<uint32_t>(d.count, 16), step = std::max<uint32_t>(1, d.count / n);
         uint32_t used = 0;
         for (uint32_t i = 0; i < d.count && used < n; i += step, used++) {
             double q[4];
@@ -310,11 +311,13 @@ void vrl_end_draw(bool pushed) {
             const double c[6] = {sx, sy, sz, sum, lo, hi};
             for (int k = 0; k < 6; k++) d.place[k] = float(c[k]);
         }
-        // far out (the sky dome, the backdrop hills, distant birds): nowhere near the table, and
-        // drawn around the head they hang over it as giant shapes. Left out; the eyes' sky is the
-        // fill from the game's own sky colour.
+        // far out: nowhere near the table. The sky dome (a sphere around the camera, so its
+        // centroid sits near the camera) is drawn around the head at infinity; the rest (the
+        // backdrop hills, distant clouds and birds, all off to one side) would hang over the table
+        // as giant shapes there, so it's left out. The fill covers anything the dome doesn't.
         if (used && lo > 30000) {
-            d.kind = vrl::BACKDROP;
+            const double off = std::sqrt(sx * sx + sy * sy + sz * sz);
+            d.kind = off < 0.5 * sum ? vrl::SKY : vrl::BACKDROP;
             double t[16] = {1, 0, 0, -cam[0], 0, 1, 0, -cam[1], 0, 0, 1, -cam[2], 0, 0, 0, 1};
             vrl::mat4_mul(t, d.w, d.w);
         }
@@ -427,6 +430,12 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
         if (was != vrl::live_now) LOG("vr: live frames %s", vrl::live_now ? "kept" : "not kept (measuring)");
     }
     if (!vrl::building) return;
+    if (vrl::building->draws.empty()) {
+        // a dispatch whose command lists weren't drawn (game_frames 30, vr_camera.cpp): its top
+        // transfer copies the last frame again, and the eyes keep the frame they have
+        vrl::building.reset();
+        return;
+    }
     if (vrl::live_file.empty()) vrl::top_frames++;
     vrl::last_verts = vrl::building->verts.size();
     std::unique_ptr<vrl::Frame> f = std::move(vrl::building);
@@ -631,11 +640,14 @@ void init_headset() {
     info.depth_stencil_state.enable_depth_write = false;
     color.blend_state.enable_blend = false;
     back_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
-    // the fill's own update: premultiplied blend into the 1x1 target, no depth
+    // the fill's own update: premultiplied blend into the 1x1 target, no depth. Half floats, so a
+    // small step each frame isn't rounded away as it would be in 8 bits.
     color.blend_state.enable_blend = true;
+    color.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     info.target_info.has_depth_stencil_target = false;
     fill_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
-    fill_tex = make_texture(1, 1, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    fill_tex = make_texture(1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
     if (!back_pipe || !fill_pipe || !fill_tex) LOG("vr: sky fill: %s", SDL_GetError());
     std::thread(pl_worker).detach();
 }
