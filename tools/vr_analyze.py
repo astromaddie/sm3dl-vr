@@ -1,6 +1,8 @@
 """Analyse a VR capture (SM3DL_VR_CAPTURE) and drive its offscreen replay.
 
   vr_analyze.py jobs <dir>    classify draws, fit the uniform layout, write jobs.txt
+  vr_analyze.py views <dir>   jobs for fixed eye poses around the real game camera (game camera
+                              and capture camera captures alike), write jobs.txt and views.json
   vr_analyze.py report <dir>  diff the replays against the game's images, write report.txt
 
 Needs numpy and Pillow.
@@ -380,6 +382,127 @@ def jobs(d):
     print(json.dumps({k: v for k, v in summary.items() if k not in ("exceptions", "p_groups", "classes_all")}, indent=1))
 
 
+def look_at(pos, at, up):
+    """A LookAt view in the game's layout (rows, camera looking down -z), checked against captures."""
+    z = pos - at
+    z = z / np.linalg.norm(z)
+    x = np.cross(up, z)
+    x = x / np.linalg.norm(x)
+    y = np.cross(z, x)
+    m = np.eye(4)
+    m[0, :3], m[1, :3], m[2, :3] = x, y, z
+    m[:3, 3] = -m[:3, :3] @ pos
+    return m
+
+
+def eye_poses(pos, at):
+    """Eye poses around the game camera's target, all from the game camera's own pose."""
+    world_up = np.array([0.0, 1.0, 0.0])
+    back = pos - at
+    dist = np.linalg.norm(back)
+    flat = back - world_up * (back @ world_up)
+    flat /= np.linalg.norm(flat)
+    side = np.cross(world_up, flat)
+
+    def orbit(yaw, elevation, scale=1.0):
+        t = math.radians(yaw)
+        h = flat * math.cos(t) + side * math.sin(t)
+        e = math.radians(elevation)
+        return at + scale * dist * (h * math.cos(e) + world_up * math.sin(e))
+
+    elev = math.degrees(math.asin(np.clip((back @ world_up) / dist, -1, 1)))
+    shift = 0.08 * dist * side + 0.04 * dist * world_up
+    return {
+        "yaw0": (pos, at),
+        "yaw90": (orbit(90, elev), at),
+        "yaw180": (orbit(180, elev), at),
+        "above45": (orbit(0, 45), at),
+        "shift": (pos + shift, at + shift),
+        "table": (orbit(30, 45, 3.0), at),
+    }, elev
+
+
+def views(d):
+    """Replay jobs for fixed eye poses around the real game camera, the same for a game camera
+    capture and a capture camera one, so the two can be compared view for view."""
+    surfaces, cameras, events, draws, left_end, left_pass, right_end = analyse(d)
+    target = events[left_end]["surface"]
+    left = [r for r in draws if r["pass"] == left_pass]
+    world = [r for r in left if r["cls"] in ("world", "stencil_volume", "stencil_shade", "sky")]
+    keys = Counter(tuple(np.round(proj(r), 5).reshape(-1)) for r in world)
+    p_cap = np.array(keys.most_common(1)[0][0]).reshape(4, 4)
+    cam = cameras.get(left_pass) or cameras.get(0)
+    # The runtime draws a frame after the patch has put the real camera back, so the record's
+    # pos_at_up/view is the real camera. With the capture camera on, the draws used it: take its
+    # pose from the record's cap (the hook's last swap) and the game's own pose from real.
+    wide = bool(cam.get("wide"))  # the capture camera was on when the capture started
+    pau = np.array(cam["real"] if wide else cam["pos_at_up"], dtype=np.float64)
+    pos, at, up = pau[0:3], pau[3:6], pau[6:9]
+    cap = np.array(cam["cap"] if wide else cam["pos_at_up"], dtype=np.float64)
+    v_cap = look_at(cap[0:3], cap[3:6], cap[6:9]) if wide else np.vstack([np.array(cam["view"]).reshape(3, 4), [0, 0, 0, 1]])
+    check = np.abs(look_at(cap[0:3], cap[3:6], cap[6:9]) - v_cap).max()
+    # the eye uses the game's projection: the capture's own, with the field of view put back
+    cot_cap = max(abs(p_cap[0, 1]), abs(p_cap[1, 0]), abs(p_cap[0, 0]), abs(p_cap[1, 1]))
+    p_eye = p_cap.copy()
+    if wide:
+        s = cam["game_cot"] / (1 / math.tan(math.radians(cam["fov"] / 2)))
+        p_eye[0] *= s
+        p_eye[1] *= s
+    poses, elev = eye_poses(pos, at)
+    summary = {"wide": wide, "fov": cam.get("fov", 0), "lookat_check": float(check),
+               "real_camera": pau.tolist(), "capture_camera": cap.tolist(), "elevation": elev,
+               "p_cap_cot": float(cot_cap), "classes_left": Counter(r["cls"] for r in left).most_common()}
+    # what the capture holds: world draws and vertices, and how far they reach from the target
+    pts = [r["raw"] for r in left if r["cls"] == "world" and len(r["raw"])]
+    if pts:
+        clip = np.vstack(pts)
+        clip = clip[clip[:, 3] > 0]
+        e = clip @ np.linalg.inv(p_cap).T
+        wpos = (e / e[:, 3:4]) @ np.linalg.inv(v_cap).T
+        rel = wpos[:, :3] - at
+        horiz = np.hypot(rel[:, 0], rel[:, 2])
+        summary["world_draws"] = len(pts)
+        summary["world_vertices"] = int(len(clip))
+        summary["horizontal_reach_pct"] = {p: float(np.percentile(horiz, p)) for p in (50, 90, 99, 100)}
+    lines = []
+
+    def job(name, assign):
+        lines.extend([f"job {name}", f"target {target}", f"until {left_end}", "winding 0"])
+        mats = {}
+        for i, (mode, m) in assign.items():
+            if m is None:
+                lines.append(f"draw {i} {mode} -1")
+                continue
+            k = m.tobytes()
+            if k not in mats:
+                mats[k] = len(mats)
+                lines.append(matrix_line(mats[k], m))
+            lines.append(f"draw {i} {mode} {mats[k]}")
+        lines.append("end")
+
+    job("identity_final", {})
+    job("identity_raw_w0", {r["i"]: ("r", refit(r)) for r in left if r["cls"] not in ("rtt", "bottom")})
+    for name, (epos, eat) in poses.items():
+        v_eye = look_at(epos, eat, np.array([0.0, 1.0, 0.0]))
+        x = v_eye @ np.linalg.inv(v_cap)
+        xs = x.copy()
+        xs[:3, 3] = 0
+        for sky in (True, False):
+            assign = {}
+            for r in left:
+                if r["cls"] in ("2d", "hud3d"):
+                    assign[r["i"]] = ("x", None)
+                elif r["cls"] == "sky":
+                    assign[r["i"]] = ("r", refit(r) @ p_eye @ xs @ np.linalg.inv(proj(r))) if sky else ("x", None)
+                elif r["cls"] in ("world", "stencil_volume", "stencil_shade"):
+                    assign[r["i"]] = ("r", refit(r) @ p_eye @ x @ np.linalg.inv(proj(r)))
+            job(f"view_{name}" + ("" if sky else "_nosky"), assign)
+    (d / "jobs.tmp").write_text("\n".join(lines) + "\n")
+    (d / "jobs.tmp").replace(d / "jobs.txt")
+    (d / "views.json").write_text(json.dumps(summary, indent=1))
+    print(json.dumps(summary, indent=1))
+
+
 def upright(path):
     # targets are stored rotated (240 x 400); the LCD shows them turned a quarter
     return np.asarray(Image.open(path).convert("RGB").transpose(Image.ROTATE_90)).astype(np.int16)
@@ -428,4 +551,4 @@ def report(d):
 
 if __name__ == "__main__":
     cmd, path = sys.argv[1], Path(sys.argv[2])
-    {"jobs": jobs, "report": report}[cmd](path)
+    {"jobs": jobs, "views": views, "report": report}[cmd](path)

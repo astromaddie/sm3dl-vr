@@ -1,0 +1,386 @@
+// VR capture camera and logic checks (SM3DL_VR builds only).
+//
+// The 60 fps patch's camera_entry (EUR 0x3a19bc) runs with stage 0 at the top of every dispatch,
+// before the logic tick, where it writes the real camera back, and with stage 1 (and 2 for a second
+// eye) inside the draw, where it writes the blended camera. The build renames the recompiled
+// function to f_003a19bc_orig (tools/vr_wrap.py) and this file takes its name, so every call goes
+// through here.
+//
+// SM3DL_VR_WIDE=dist=<k>,pitch=<deg>,fov=<deg>[,file=<path>]
+//   After a render stage, swap in a capture camera: the same target, the game camera's heading,
+//   <k> times its distance, <pitch> degrees above the target, and a vertical field of view of
+//   <fov> degrees (0 keeps the game's). With file=, the swap is on only while <path> exists. The
+//   real camera goes back before the next stage 0, so logic, collision and the stick direction
+//   never see the capture camera.
+// SM3DL_VR_STATE=<csv>
+//   One row per logic tick, written just before the tick runs: Mario's position, the real camera,
+//   the course timer, and a hash and count of the xorshift RNG (0x24b12c) calls made outside the
+//   draw (the logic tick) and inside it. SM3DL_VR_MARIO=<address> reads Mario's position there.
+// SM3DL_VR_SCRIPT=<file>
+//   Drives the pad from a script keyed by logic tick instead of host time. Lines are
+//   "<tick> <buttons> [<circle x> <circle y>]" (buttons as in SM3DL_CONTROL, or "-"), each
+//   holding from that tick on. Tick 0 is the first logic tick, after <file>.go appears, with an
+//   active camera that wasn't seen before (entering a course). While it runs, the HID timer stops writing
+//   the pad ring and the pad gets exactly one sample just before each logic tick.
+#include "frontend/frontend.h"
+#include "log.h"
+#include "memory.h"
+#include "recomp.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+extern "C" {
+void f_003a19bc_orig(Ctx *ctx);
+void f_0024b12c_orig(Ctx *ctx);
+void f_0036de88(Ctx *ctx); // LookAt: rebuilds the 3x4 view at cam+4 from pos, at, up
+void f_00265b90(Ctx *ctx); // stereo camera setup from the central camera
+}
+
+namespace hle {
+void vr_hid_pump(); // hid.cpp (VR builds): one pad sample now, from vr_hid_script_input
+}
+
+namespace sm3dl_vr {
+namespace {
+
+constexpr uint32_t CONTROL = 0x00432000;
+constexpr uint32_t DISPATCH = CONTROL + 0x08, TICKS = CONTROL + 0x40;
+constexpr uint32_t STEREO_ARGS = CONTROL + 0xc00, ACTIVE = CONTROL + 0xe00;
+constexpr uint32_t LOOKAT_VTABLE = 0x003d9628;
+
+uint32_t rd(uint32_t p) { return p && !(p & 3u) && mem::is_committed(p) ? mem::read32(p) : 0u; }
+float rdf(uint32_t p) { return std::bit_cast<float>(rd(p)); }
+void wrf(uint32_t p, float v) { mem::write32(p, std::bit_cast<uint32_t>(v)); }
+
+// the camera the patch would pick: *(*(*(*0x3e23c4+0x54)+0x20)) with the LookAtCamera vtable
+uint32_t active_camera() {
+    uint32_t p = rd(0x003e23c4);
+    for (uint32_t off : {0x54u, 0x20u, 0u}) p = p ? rd(p + off) : 0;
+    return p && rd(p) == LOOKAT_VTABLE ? p : 0;
+}
+
+struct Wide {
+    bool on = false;
+    float dist = 4, pitch = 45, fov = 0;
+    std::filesystem::path file;
+} wide;
+
+struct State {
+    std::FILE *csv = nullptr;
+    uint32_t rng_logic = 0, rng_other = 0, n_logic = 0, n_other = 0;
+} state;
+
+struct Script {
+    std::string path;
+    std::vector<std::pair<int, frontend::Input>> lines;
+    bool armed = false, running = false;
+    int start_tick = 0;
+    frontend::Input now{};
+} script;
+
+// the real camera while the capture camera is in place
+uint32_t swapped = 0;
+float real[9];
+uint32_t proj_addr = 0; // the original projection the stereo setup reads, while widened
+float real_proj[16];
+uint32_t last_camera = 0, dispatches = 0;
+bool wide_file_on = false;
+// the last capture camera and the real one it stood in for. The runtime draws a frame's command
+// list after the next stage 0, so the capture can't read the camera from memory at draw time.
+float last_real[9], last_cap[9], last_cot = 0;
+bool have_last = false;
+bool rendering = false; // between a render stage and the next stage 0
+
+void init() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (const char *e = std::getenv("SM3DL_VR_WIDE")) {
+        wide.on = true;
+        std::stringstream ss(e);
+        std::string kv;
+        while (std::getline(ss, kv, ',')) {
+            auto eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "dist") wide.dist = std::strtof(v.c_str(), nullptr);
+            else if (k == "pitch") wide.pitch = std::strtof(v.c_str(), nullptr);
+            else if (k == "fov") wide.fov = std::strtof(v.c_str(), nullptr);
+            else if (k == "file") wide.file = v;
+        }
+        LOG("vr: capture camera dist x%.2f pitch %.1f fov %.1f%s%s", wide.dist, wide.pitch, wide.fov,
+            wide.file.empty() ? "" : " while ", wide.file.string().c_str());
+    }
+    if (const char *e = std::getenv("SM3DL_VR_STATE")) {
+        state.csv = std::fopen(e, "wb");
+        if (state.csv)
+            std::fputs("tick,scene,dispatch,camera,x,y,z,cpx,cpy,cpz,cax,cay,caz,timer,rng_logic,n_logic,rng_other,n_other,"
+                       "script\n", state.csv);
+    }
+    if (const char *e = std::getenv("SM3DL_VR_SCRIPT")) {
+        script.path = e;
+        std::ifstream in(e);
+        std::string line;
+        while (std::getline(in, line)) {
+            std::istringstream ls(line);
+            int tick;
+            std::string buttons;
+            int cx = 0, cy = 0;
+            if (!(ls >> tick >> buttons)) continue;
+            ls >> cx >> cy;
+            frontend::Input input;
+            static const std::pair<const char *, uint32_t> names[] = {
+                {"a", 1u << 0}, {"b", 1u << 1}, {"select", 1u << 2}, {"start", 1u << 3}, {"right", 1u << 4},
+                {"left", 1u << 5}, {"up", 1u << 6}, {"down", 1u << 7}, {"r", 1u << 8}, {"l", 1u << 9},
+                {"x", 1u << 10}, {"y", 1u << 11}};
+            std::stringstream bs(buttons);
+            std::string b;
+            while (std::getline(bs, b, '+'))
+                for (auto &[n, bit] : names)
+                    if (b == n) input.buttons |= bit;
+            input.circle_x = int16_t(cx), input.circle_y = int16_t(cy);
+            script.lines.push_back({tick, input});
+        }
+        LOG("vr: input script %s, %zu lines", e, script.lines.size());
+    }
+}
+
+bool wide_active() {
+    if (!wide.on) return false;
+    if (wide.file.empty()) return true;
+    if (dispatches % 15 == 0) {
+        std::error_code ec;
+        wide_file_on = std::filesystem::exists(wide.file, ec);
+    }
+    return wide_file_on;
+}
+
+void call(Ctx *ctx, void (*fn)(Ctx *), uint32_t r0, uint32_t r1, uint32_t r2 = 0) {
+    ctx->r[0] = r0, ctx->r[1] = r1, ctx->r[2] = r2, ctx->r[14] = 0;
+    fn(ctx);
+}
+
+// rebuild cam's view and, when the saved stereo arguments belong to it, the eye cameras
+void rebuild(Ctx *ctx, uint32_t cam) {
+    Ctx saved = *ctx;
+    call(ctx, f_0036de88, cam, cam + 4);
+    if (rd(STEREO_ARGS + 8) == cam) {
+        *ctx = saved;
+        ctx->s[0] = rd(STEREO_ARGS + 0x10), ctx->s[1] = rd(STEREO_ARGS + 0x14);
+        call(ctx, f_00265b90, rd(STEREO_ARGS), rd(STEREO_ARGS + 4), cam);
+    }
+    *ctx = saved;
+}
+
+void restore(Ctx *ctx) {
+    if (!swapped) return;
+    if (rd(swapped) == LOOKAT_VTABLE) {
+        for (int i = 0; i < 9; i++) wrf(swapped + 0x34 + 4 * uint32_t(i), real[i]);
+        if (proj_addr)
+            for (int i = 0; i < 16; i++) wrf(proj_addr + 4 * uint32_t(i), real_proj[i]);
+        rebuild(ctx, swapped);
+    }
+    swapped = 0, proj_addr = 0;
+}
+
+void dump_camera(uint32_t cam) {
+    uint32_t obj = rd(STEREO_ARGS), r1 = rd(STEREO_ARGS + 4);
+    LOG("vr: camera %08x stereo args %08x %08x %08x d0 %g %g", cam, obj, r1, rd(STEREO_ARGS + 8),
+        rdf(STEREO_ARGS + 0x10), rdf(STEREO_ARGS + 0x14));
+    auto row = [](const char *name, uint32_t a, int n) {
+        std::string s;
+        char buf[32];
+        for (int i = 0; i < n; i++) std::snprintf(buf, sizeof buf, " %.6g", rdf(a + 4 * uint32_t(i))), s += buf;
+        LOG("vr:  %s @%08x:%s", name, a, s.c_str());
+    };
+    row("cam+0x04 view", cam + 4, 12);
+    row("cam+0x34 pos/at/up", cam + 0x34, 9);
+    row("cam+0x58..", cam + 0x58, 24);
+    if (r1) row("r1", r1, 32);
+    if (obj)
+        for (uint32_t off = 0; off < 0x2c0; off += 0x40) {
+            char name[16];
+            std::snprintf(name, sizeof name, "obj+%03x", off);
+            row(name, obj + off, 16);
+        }
+}
+
+// widen the original projection the stereo setup reads. Its r1 is the camera's projection object
+// (cam+0xb0 in courses), which holds a row-major 4x4 at +8 (near 100, far 100000 in 1-1). Checks
+// that it is a perspective (row 3 = 0 0 -1 0), then scales the x and y terms by the cotangent ratio.
+void widen_projection() {
+    if (wide.fov <= 0) return;
+    uint32_t p = rd(STEREO_ARGS + 4);
+    if (!p) return;
+    p += 8;
+    float m[16];
+    for (int i = 0; i < 16; i++) m[i] = rdf(p + 4 * uint32_t(i));
+    if (!(std::fabs(m[14] + 1) < 1e-3f && std::fabs(m[12]) < 1e-6f && std::fabs(m[13]) < 1e-6f && std::fabs(m[15]) < 1e-6f)) {
+        static bool said = false;
+        if (!said) LOG("vr: stereo r1 %08x isn't a perspective; field of view unchanged", p), said = true;
+        return;
+    }
+    float cot_now = m[5];
+    last_cot = cot_now;
+    float cot_want = 1.0f / std::tan(wide.fov * 0.5f * 3.14159265f / 180);
+    float s = cot_want / cot_now;
+    std::memcpy(real_proj, m, sizeof m);
+    proj_addr = p;
+    for (int i : {0, 1, 2, 4, 5, 6}) wrf(p + 4 * uint32_t(i), m[i] * s);
+}
+
+void swap_in(Ctx *ctx) {
+    uint32_t cam = rd(ACTIVE);
+    if (!cam || cam != active_camera()) return;
+    float f[9];
+    for (int i = 0; i < 9; i++) f[i] = rdf(cam + 0x34 + 4 * uint32_t(i));
+    float dx = f[3] - f[0], dz = f[5] - f[2];
+    float h = std::sqrt(dx * dx + dz * dz);
+    float d = std::sqrt(dx * dx + dz * dz + (f[4] - f[1]) * (f[4] - f[1]));
+    if (h < 1e-3f || d < 1e-3f) return;
+    if (swapped != cam) std::memcpy(real, f, sizeof f);
+    swapped = cam;
+    float D = d * wide.dist, e = wide.pitch * 3.14159265f / 180;
+    float pos[3] = {f[3] - dx / h * D * std::cos(e), f[4] + D * std::sin(e), f[5] - dz / h * D * std::cos(e)};
+    for (int i = 0; i < 3; i++) wrf(cam + 0x34 + 4 * uint32_t(i), pos[i]);
+    wrf(cam + 0x4c, 0), wrf(cam + 0x50, 1), wrf(cam + 0x54, 0);
+    if (!proj_addr) widen_projection();
+    rebuild(ctx, cam);
+    std::memcpy(last_real, real, sizeof real);
+    for (int i = 0; i < 9; i++) last_cap[i] = rdf(cam + 0x34 + 4 * uint32_t(i));
+    have_last = true;
+}
+
+void log_tick() {
+    uint32_t tick = rd(TICKS) + 1; // the tick about to run
+    uint32_t app = rd(0x003e23c4);
+    uint32_t actor = app ? rd(app + 0x5c) : 0, pose = actor ? rd(actor + 0x14) : 0;
+    static const uint32_t mario = [] {
+        const char *e = std::getenv("SM3DL_VR_MARIO");
+        return e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u;
+    }();
+    if (mario) pose = mario - 4;
+    uint32_t timer = app;
+    for (uint32_t off : {0x14u, 0x1cu, 0x90u, 0x1b0u, 0x24u}) timer = timer ? rd(timer + off) : 0;
+    uint32_t cam = rd(ACTIVE);
+    if (state.csv) {
+        std::fprintf(state.csv, "%u,%d,%u,%08x,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,%08x,%u,%08x,%u,%d\n", tick,
+                     script.running ? int(tick) - script.start_tick : -1, rd(DISPATCH), cam,
+                     pose ? rdf(pose + 4) : 0.f, pose ? rdf(pose + 8) : 0.f, pose ? rdf(pose + 12) : 0.f,
+                     cam ? rdf(cam + 0x34) : 0.f, cam ? rdf(cam + 0x38) : 0.f, cam ? rdf(cam + 0x3c) : 0.f,
+                     cam ? rdf(cam + 0x40) : 0.f, cam ? rdf(cam + 0x44) : 0.f, cam ? rdf(cam + 0x48) : 0.f,
+                     timer ? rd(timer + 0x18) : 0, state.rng_logic, state.n_logic, state.rng_other, state.n_other,
+                     int(script.now.buttons));
+        if (tick % 30 == 0) std::fflush(state.csv);
+    }
+    state.rng_logic = state.rng_other = state.n_logic = state.n_other = 0;
+}
+
+void script_tick() {
+    if (script.path.empty()) return;
+    uint32_t tick = rd(TICKS) + 1;
+    uint32_t cam = rd(ACTIVE);
+    if (!script.armed && !script.running && dispatches % 15 == 0) {
+        std::error_code ec;
+        if (std::filesystem::exists(script.path + ".go", ec)) {
+            script.armed = true;
+            LOG("vr: input script armed at tick %u", tick);
+        }
+    }
+    // start on the first camera that wasn't active before the script was armed (the course's;
+    // the map camera can come and go around the arm)
+    static std::vector<uint32_t> before;
+    bool known = std::find(before.begin(), before.end(), cam) != before.end();
+    if (cam && !known && !script.armed && !script.running) before.push_back(cam), known = true;
+    if (script.armed && cam && !known) {
+        script.armed = false, script.running = true, script.start_tick = int(tick);
+        LOG("vr: input script starts at tick %u (camera %08x)", tick, cam);
+    }
+    if (!script.running) return;
+    int t = int(tick) - script.start_tick;
+    frontend::Input in{};
+    for (auto &[at, input] : script.lines)
+        if (at <= t) in = input;
+    script.now = in;
+    if (!script.lines.empty() && t == script.lines.back().first + 1) {
+        std::ofstream(script.path + ".done").put('\n');
+        LOG("vr: input script done at tick %u", tick);
+    }
+    if (const char *dump = std::getenv("SM3DL_VR_DUMP"); dump && (t == 230 || t == 320 || t == 334)) {
+        // the guest heap, for finding state by how it changes (uncommitted pages left zero)
+        auto path = std::filesystem::path(dump) / ("heap_" + std::to_string(t) + ".bin");
+        if (std::FILE *f = std::fopen(path.string().c_str(), "wb")) {
+            static std::vector<uint8_t> zero(0x1000);
+            for (uint32_t a = 0x14000000; a < 0x18000000; a += 0x1000)
+                std::fwrite(mem::is_committed(a) ? mem::ptr(a) : zero.data(), 1, 0x1000, f);
+            std::fclose(f);
+        }
+    }
+    hle::vr_hid_pump();
+}
+
+} // namespace
+
+bool hid_scripted() { return script.running; }
+frontend::Input hid_script_input() { return script.now; }
+
+} // namespace sm3dl_vr
+
+using namespace sm3dl_vr;
+
+extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
+    init();
+    uint32_t stage = ctx->r[0];
+    rendering = stage != 0;
+    if (stage == 0) {
+        dispatches++;
+        restore(ctx);
+    }
+    f_003a19bc_orig(ctx);
+    if (stage == 0) {
+        if (!(rd(DISPATCH) & 1)) { // the logic tick runs next
+            script_tick();
+            log_tick();
+        }
+        uint32_t cam = rd(ACTIVE);
+        if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));
+        if (cam) last_camera = cam;
+        return;
+    }
+    static uint32_t dumped = 0;
+    if (wide.on && rd(ACTIVE) && dumped != rd(ACTIVE) && rd(STEREO_ARGS + 8) == rd(ACTIVE)) {
+        dumped = rd(ACTIVE);
+        dump_camera(dumped);
+    }
+    if (wide_active()) swap_in(ctx);
+}
+
+extern "C" void f_0024b12c(Ctx *RECOMP_RESTRICT ctx) {
+    f_0024b12c_orig(ctx);
+    uint32_t v = ctx->r[0];
+    if (!rendering) state.rng_logic = (state.rng_logic * 0x01000193u) ^ v, state.n_logic++;
+    else state.rng_other = (state.rng_other * 0x01000193u) ^ v, state.n_other++;
+}
+
+namespace sm3dl_vr {
+// the real camera's pos/at/up while the capture camera is in place (for the capture record)
+bool real_camera(float out[9], float cap[9]) {
+    if (!have_last || !wide_file_on && !wide.file.empty() || !wide.on) return false;
+    std::memcpy(out, last_real, sizeof last_real);
+    std::memcpy(cap, last_cap, sizeof last_cap);
+    return true;
+}
+float capture_fov() { return wide.fov; }
+// the game's own projection scale (cot of half its vertical field of view) at the last swap
+float game_cot() { return last_cot; }
+} // namespace sm3dl_vr

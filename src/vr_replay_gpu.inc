@@ -51,6 +51,11 @@ struct Camera {
     bool ok = false;
     uint32_t vtable = 0;
     float view[12] = {}, pos_at_up[9] = {};
+    // the last capture camera (cap) and the real camera it replaced (src/vr_camera.cpp), if any.
+    // The draws of a frame run after the real camera is back, so the analysis picks between
+    // pos_at_up and cap by the draws' projection.
+    bool wide = false;
+    float real[9] = {}, cap[9] = {}, fov = 0, game_cot = 0;
 };
 
 std::filesystem::path dir;
@@ -109,6 +114,9 @@ Camera read_camera() {
     c.vtable = rd(p);
     for (int i = 0; i < 12; i++) c.view[i] = std::bit_cast<float>(rd(p + 4 + 4 * uint32_t(i)));
     for (int i = 0; i < 9; i++) c.pos_at_up[i] = std::bit_cast<float>(rd(p + 0x34 + 4 * uint32_t(i)));
+    c.wide = sm3dl_vr::real_camera(c.real, c.cap);
+    c.fov = sm3dl_vr::capture_fov();
+    c.game_cot = sm3dl_vr::game_cot();
     c.ok = true;
     return c;
 }
@@ -239,6 +247,10 @@ void write_capture() {
         for (int k = 0; k < 12; k++) std::fprintf(js, "%s%.9g", k ? "," : "", c.view[k]);
         std::fprintf(js, "],\"pos_at_up\":[");
         for (int k = 0; k < 9; k++) std::fprintf(js, "%s%.9g", k ? "," : "", c.pos_at_up[k]);
+        std::fprintf(js, "],\"wide\":%d,\"fov\":%.9g,\"game_cot\":%.9g,\"real\":[", int(c.wide), c.fov, c.game_cot);
+        for (int k = 0; k < 9; k++) std::fprintf(js, "%s%.9g", k ? "," : "", c.real[k]);
+        std::fprintf(js, "],\"cap\":[");
+        for (int k = 0; k < 9; k++) std::fprintf(js, "%s%.9g", k ? "," : "", c.cap[k]);
         std::fprintf(js, "]}\n");
     }
     for (size_t i = 0; i < events.size(); i++) {
@@ -509,7 +521,9 @@ void vr_note_key(const PipelineKey &k) {
         for (int c = 0; c < 4; c++) d.f[r][c] = vs.f[r][c];
     d.pass = vr::pass;
     if (size_t(vr::pass) >= vr::cameras.size()) vr::cameras.resize(size_t(vr::pass) + 1);
-    if (!vr::cameras[size_t(vr::pass)].ok) vr::cameras[size_t(vr::pass)] = vr::read_camera();
+    // the camera as of the pass's last draw: a pass starts before the patch's render stage writes
+    // the blended camera (and before the capture camera goes in), so its first draw sees the old one
+    vr::cameras[size_t(vr::pass)] = vr::read_camera();
     vr::building_valid = true;
 }
 
