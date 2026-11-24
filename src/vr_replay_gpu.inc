@@ -680,6 +680,9 @@ struct CDraw {
     SDL_GPUBuffer *vbuf = nullptr;
     SDL_GPUTexture *lut = nullptr;
     bool lut_pending = true;
+    // worked out once, at its first insert: the replay pipeline, and (P_cap V_cap)^-1
+    SDL_GPUGraphicsPipeline *pipeline = nullptr;
+    float unproject[16];
 };
 // how far live draws are from the cached ones: world position, texture coordinates, colour
 // A vertex has moved when it is further off than 1 unit plus 0.1% of its distance from the camera
@@ -706,7 +709,7 @@ struct Entry {
     uint64_t run = 0;
     float view[12] = {};
     std::vector<CDraw> draws;
-    uint64_t verify_run = 0;
+    uint64_t verify_run = 0, alive_run = 0;
     size_t verify_next = 0;
     Check check;
     // the centre of all its draws, live and cached, and the cached extent, in the current check
@@ -1107,11 +1110,11 @@ bool vr_cache_texture_alive(SDL_GPUTexture *t) {
 }
 
 void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface *depth) {
-    float v_now[16], v_cap[16], v_cap_inv[16];
+    float v_now[16], pv_now[16];
     vrc::view4(walk.view, v_now);
-    vrc::view4(e.view, v_cap);
-    if (!vrc::mat_inv(v_cap, v_cap_inv)) return;
     vrc::stats.inserted_actors++;
+    bool check_textures = e.alive_run != vrc::run; // once a run is enough
+    e.alive_run = vrc::run;
     for (vrc::CDraw &d : e.draws) {
         if (d.lut_pending || d.raw.empty()) continue;
         if ((d.rec.depth != nullptr) != (depth != nullptr) || d.rec.color->tw != color->tw || d.rec.color->th != color->th) {
@@ -1119,7 +1122,7 @@ void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface
             continue;
         }
         bool alive = true;
-        for (int u = 0; u < 3; u++) alive = alive && vr_cache_texture_alive(d.rec.tex[u]);
+        for (int u = 0; u < 3 && check_textures; u++) alive = alive && vr_cache_texture_alive(d.rec.tex[u]);
         if (!alive) {
             vrc::stats.dead_textures++;
             e.state = 3; // a texture it used is gone: let the game draw it again
@@ -1147,16 +1150,21 @@ void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface
             submit_commands(cmd);
             SDL_ReleaseGPUTransferBuffer(dev, tb);
         }
-        float p_inv[16], m[16];
-        if (!vrc::mat_inv(d.p, p_inv)) continue;
+        if (!d.pipeline) {
+            if (!vrc::pv_inverse(d.p, e.view, d.unproject)) {
+                e.state = 3;
+                return;
+            }
+            d.pipeline = vr::replay_pipeline(d.key, d.cull, 0);
+        }
         // E = refit * P_now * V_now * V_cap^-1 * P_cap^-1 (m is E without the refit, for the capture)
+        float m[16];
         const float *pn = vrc::have_p_now ? vrc::p_now : d.p;
-        vrc::mat_mul(v_cap_inv, p_inv, m);
-        vrc::mat_mul(v_now, m, m);
-        vrc::mat_mul(pn, m, m);
+        vrc::mat_mul(pn, v_now, pv_now);
+        vrc::mat_mul(pv_now, d.unproject, m);
         DrawRec r = d.rec;
         r.color = color, r.depth = depth;
-        r.pipeline = vr::replay_pipeline(d.key, d.cull, 0);
+        r.pipeline = d.pipeline;
         r.first = 0, r.count = uint32_t(d.raw.size());
         r.match = 0, r.tris = 0, r.ifirst = 0, r.interpolated = false, r.hud_part = 0;
         r.pause_sprite = r.hide_pause_title = false;

@@ -139,10 +139,10 @@ struct Frozen {
 } frozen;
 constexpr uint32_t CMD_WRITE = 0x003e2e30; // the game's command buffer write pointer
 // A cached actor is drawn live once now and then, and its draws checked against the cache: the
-// first time 6 walks after it froze (its cache is taken at 2), then every 90 walks (1.5 s).
+// first time 6 walks after it froze (its cache is taken at 2), then every 30 walks (half a second).
 // One that went somewhere (a rail it keeps riding, a bird) is drawn live from then on, so it
 // doesn't jump when it wakes. Animation in place (a coin turning, a flag waving) stays frozen.
-constexpr uint32_t CHECK_FIRST = 6, CHECK_EVERY = 90;
+constexpr uint32_t CHECK_FIRST = 6, CHECK_EVERY = 30;
 
 // SM3DL_VR_PROBE=<dir>,<tick>[,<dispatches>]: every guest call (address, r0, r1, lr, thread) and
 // every command list and draw the runtime processes, in one sequence, from the dispatch before
@@ -640,10 +640,12 @@ extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
     init();
     uint32_t actor = ctx->r[0];
     if (frozen.on && ctx->r[14] == 0x0027968cu) {
-        if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) {
-            frozen.kept.push_back(actor);
-            if (uint32_t d = draw_object(actor)) frozen.by_draw[d] = {actor, frozen.walks, frozen.walks + CHECK_FIRST};
-        }
+        if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) frozen.kept.push_back(actor);
+        // a fresh freeze, maybe of a new actor at the address of one from an earlier scene: start
+        // its cache over, under its own draw object
+        std::erase_if(frozen.by_draw, [&](const auto &kv) { return kv.second.actor == actor; });
+        if (frozen.cache) pica::gpu::vr_cache_drop(actor, false);
+        if (uint32_t d = draw_object(actor)) frozen.by_draw[d] = {actor, frozen.walks, frozen.walks + CHECK_FIRST};
         if (frozen.log && std::find(frozen.seen.begin(), frozen.seen.end(), actor) == frozen.seen.end()) {
             frozen.seen.push_back(actor);
             auto words = [](uint32_t a, int n) {
