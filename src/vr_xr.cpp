@@ -89,16 +89,21 @@ struct Settings {
     int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
     int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
     int snap_angle = 30;
-    int hud_panel = 1;           // 1: the top screen as a small monitor at the table's far edge;
-                                 // 2: only the HUD's 2D draws (not working yet); 0: none
+    int hud_mode = 0;            // 0 floating: the course HUD's groups over the table's far edge;
+                                 // 1 monitor: the whole top screen on a small monitor there; 2 off
+    float hud_height = 0.14f;    // metres from the table top to the HUD's top edge
+    float hud_distance = 0.03f;  // metres behind the table's far edge
+    float hud_scale = 1.0f;      // 1: 1.25 mm per 3DS pixel (digits about 1 degree tall from the seat)
 } cfg;
+const char *HUD_MODES[] = {"floating", "monitor", "off"};
 std::set<std::string> edited;
 std::filesystem::path cfg_path;
 std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_ceiling", "table_edge",
-                      "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_panel"};
+                      "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_mode", "hud_height",
+                      "hud_distance", "hud_scale"};
 
 void set_key(const std::string &k, const std::string &v) {
     float f = std::strtof(v.c_str(), nullptr);
@@ -114,7 +119,12 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
     else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
-    else if (k == "hud_panel") cfg.hud_panel = std::clamp(int(f), 0, 2);
+    else if (k == "hud_mode") {
+        for (int m = 0; m < 3; m++)
+            if (v.find(HUD_MODES[m]) != std::string::npos) cfg.hud_mode = m;
+    } else if (k == "hud_height") cfg.hud_height = std::clamp(f, -0.2f, 0.6f);
+    else if (k == "hud_distance") cfg.hud_distance = std::clamp(f, -0.3f, 1.0f);
+    else if (k == "hud_scale") cfg.hud_scale = std::clamp(f, 0.3f, 3.0f);
 }
 std::string get_key(const std::string &k) {
     char b[32];
@@ -130,7 +140,10 @@ std::string get_key(const std::string &k) {
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
     else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
-    else if (k == "hud_panel") std::snprintf(b, sizeof b, "%d", int(cfg.hud_panel));
+    else if (k == "hud_mode") std::snprintf(b, sizeof b, "%s", HUD_MODES[cfg.hud_mode]);
+    else if (k == "hud_height") std::snprintf(b, sizeof b, "%.3f", cfg.hud_height);
+    else if (k == "hud_distance") std::snprintf(b, sizeof b, "%.3f", cfg.hud_distance);
+    else if (k == "hud_scale") std::snprintf(b, sizeof b, "%.2f", cfg.hud_scale);
     else b[0] = 0;
     return b;
 }
@@ -903,10 +916,11 @@ M4 table_transform(const pica::gpu::VrLiveInfo &info, double t, M4 *rotation) {
                mul(r, mul(scale(s, s, s), translate(-xr.anchor[0], -xr.anchor[1], -xr.anchor[2]))));
 }
 
-void save_png(SDL_GPUTransferBuffer *tb, const std::string &file) {
+void save_png(SDL_GPUTransferBuffer *tb, const std::string &file, uint32_t w = 0, uint32_t h = 0) {
     auto *px = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(xr.dev, tb, false));
     if (!px) return;
-    SDL_Surface *s = SDL_CreateSurfaceFrom(int(xr.w), int(xr.h), SDL_PIXELFORMAT_ABGR8888, px, int(xr.w * 4));
+    if (!w) w = xr.w, h = xr.h;
+    SDL_Surface *s = SDL_CreateSurfaceFrom(int(w), int(h), SDL_PIXELFORMAT_ABGR8888, px, int(w * 4));
     if (s && SDL_SavePNG(s, file.c_str())) LOG("[vr-dump] wrote %s", file.c_str());
     if (s) SDL_DestroySurface(s);
     SDL_UnmapGPUTransferBuffer(xr.dev, tb);
@@ -941,6 +955,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(xr.dev);
     if (!cmd) return false;
     pica::gpu::vr_live_lock(true);
+    // each frame, so a desktop layout change can't turn the strip off
+    pica::gpu::vr_live_hud(cfg.hud_mode == 0, cfg.hud_mode == 0 && xr.course);
     const pica::gpu::VrLiveInfo info = pica::gpu::vr_live_begin(cmd);
     // a course frame is one with the table's world draws; anything else (menus, the map, the title)
     // goes on a flat panel in front of you
@@ -958,12 +974,13 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
-    float t_dist, t_height, t_size, t_depth, t_ceiling;
-    int t_edge;
+    float t_dist, t_height, t_size, t_depth, t_ceiling, h_height, h_distance, h_scale;
+    int t_edge, h_mode;
     {
         std::lock_guard lk(cfg_lock);
         t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
         t_ceiling = cfg.table_ceiling, t_edge = cfg.table_edge;
+        h_mode = cfg.hud_mode, h_height = cfg.hud_height, h_distance = cfg.hud_distance, h_scale = cfg.hud_scale;
     }
     if (dump && std::strstr(dump, "noedge")) t_edge = 0; // diagnostic views of the whole level
     // the table's sides and floor as play-space planes (inside >= 0), then in world space
@@ -987,7 +1004,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         wi.timeout = XR_INFINITE_DURATION;
         xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
     }
-    SDL_GPUTransferBuffer *dumps[2] = {};
+    SDL_GPUTransferBuffer *dumps[2] = {}, *hud_dump = nullptr;
     struct PartDump {
         std::string name;
         SDL_GPUTransferBuffer *tb;
@@ -1006,7 +1023,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         const M4 pv = mul(p, v);
         M4 world = mul(pv, table);
         M4 sky = mul(p, mul(rotation_only(v), mul(rot, scale(SKY_M / 83300.0, SKY_M / 83300.0, SKY_M / 83300.0))));
-        pica::gpu::VrPanel panels[8];
+        pica::gpu::VrPanel panels[12];
         int np = 0;
         if (xr.course && t_edge) {
             // the table's base: a plain slab whose top is the level's floor cut, a rim wider than the cut
@@ -1026,19 +1043,60 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
                 solid(mul(at, scale(side, slab, 1)), k == 0 ? 0.75f : 0.55f);
             }
         }
-        SDL_GPUTexture *hud = cfg.hud_panel == 2 ? info.hud_tex : cfg.hud_panel == 1 ? top : nullptr;
-        const uint32_t hud_w = cfg.hud_panel == 2 ? info.hud_w : uint32_t(lw), hud_h = cfg.hud_panel == 2 ? info.hud_h : uint32_t(lh);
-        if (xr.course && hud && hud_w) {
-            // a small panel standing at the table's far edge, turned to face you, tilted back a little
-            // a small screen standing on the far edge's rim, leaning back to face the seated head
-            const double pw = 0.24, ph = pw * hud_h / hud_w, lean = 0.46;
+        if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
+            // the floating HUD: the game's own HUD sprites in a few groups hanging over the far
+            // edge, at its depth, each group turned to face the seated head (like a scoreboard over
+            // a diorama). Crops are in 3DS pixels: the top screen's corner counters where their
+            // draws are this frame and, from the lower screen's course strip (laid out by
+            // course_hud_gpu.inc), the Star Medals with the reserve item, and the lives.
+            struct Crop {
+                double x, y, w, h;
+                bool strip;
+            };
+            const Crop coins{info.hud_left[0], info.hud_left[1], info.hud_left[2], info.hud_left[3], false};
+            const Crop timer{info.hud_right[0], info.hud_right[1], info.hud_right[2], info.hud_right[3], false};
+            const Crop medals{0, 0, 134, 40, true}, lives{140, 0, 78, 40, true};
+            const double s = 0.00125 * h_scale; // metres per 3DS pixel
+            const double top_y = t_height + h_height, z = -t_dist - t_size / 2 - h_distance;
+            const double side = t_size / 2 - 0.02;
+            // one group: its quads stacked downward from its top edge, centred on x
+            auto group = [&](double cx, std::initializer_list<Crop> crops, double align) {
+                double gh = 0, gw = 0;
+                auto shown = [&](const Crop &c) { return c.w > 0 && (!c.strip || info.hud_strip); };
+                for (const Crop &c : crops)
+                    if (shown(c)) gh += c.h * s, gw = std::max(gw, c.w * s);
+                if (gh <= 0) return;
+                const double cy = top_y - gh / 2;
+                const double face = std::atan2(cx, -z), lean = std::atan2(-cy, std::hypot(cx, z));
+                const M4 frame = mul(translate(cx, cy, z), mul(rot_y(-face), rot_x(-lean)));
+                double y = gh / 2;
+                for (const Crop &c : crops) {
+                    if (!shown(c)) continue;
+                    const double w = c.w * s, h = c.h * s, x = align * (gw - w) / 2;
+                    to_float(mul(pv, mul(frame, mul(translate(x, y - h / 2, 0), scale(w, h, 1)))), panels[np].mvp);
+                    const double oy = c.strip ? pica::gpu::HUD_TOP_H : 0, k = pica::gpu::HUD_SCALE;
+                    panels[np].uv[0] = float(c.x * k / info.hud_w), panels[np].uv[1] = float((c.y + oy) * k / info.hud_h);
+                    panels[np].uv[2] = float(c.w * k / info.hud_w), panels[np].uv[3] = float(c.h * k / info.hud_h);
+                    panels[np].tex = info.hud_tex, panels[np].min_alpha = 0, panels[np].premultiplied = true;
+                    panels[np].mip = true;
+                    np++;
+                    y -= h;
+                }
+            };
+            group(-side + std::max(coins.w, lives.w) * s / 2, {coins, lives}, -1);
+            group(0, {medals}, 0);
+            group(side - timer.w * s / 2, {timer}, 1);
+        } else if (xr.course && h_mode == 1 && top && lw) {
+            // the monitor: the whole top screen on a small screen standing on the far edge's rim,
+            // leaning back to face the seated head
+            const double pw = 0.24, ph = pw * lh / lw, lean = 0.46;
             double cx = 0, cz = -t_dist - t_size / 2 - 0.025, cy = t_height + 0.005 + ph / 2 * std::cos(lean);
             double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
             M4 model = mul(translate(cx, cy, cz - ph / 2 * std::sin(lean)),
                            mul(rot_y(-face), mul(rot_x(-lean), scale(pw, ph, 1))));
             to_float(mul(pv, model), panels[np].mvp);
-            panels[np].tex = hud;
-            panels[np].min_alpha = cfg.hud_panel == 2 ? 0.55f : 1.0f;
+            panels[np].tex = top;
+            panels[np].min_alpha = 1;
             panels[np].premultiplied = true;
             np++;
         } else if (!xr.course && top) {
@@ -1085,6 +1143,17 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             SDL_DownloadFromGPUTexture(cp, &src, &dst);
             SDL_EndGPUCopyPass(cp);
         }
+        if (info.hud_tex && info.hud_w) {
+            // the HUD atlas as it is (premultiplied, transparent around the sprites)
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, info.hud_w * info.hud_h * 4, 0};
+            hud_dump = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureRegion src{};
+            src.texture = info.hud_tex, src.w = info.hud_w, src.h = info.hud_h, src.d = 1;
+            SDL_GPUTextureTransferInfo dst{hud_dump, 0, info.hud_w, info.hud_h};
+            SDL_DownloadFromGPUTexture(cp, &src, &dst);
+            SDL_EndGPUCopyPass(cp);
+        }
         if (!xr.described) {
             // left-eye pictures of parts of the frame (what each rule took), first dump only
             struct Part {
@@ -1093,7 +1162,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
                 bool translucent, overlay;
             };
             std::vector<Part> parts = {{"overlay", -1, -1, false, true}, {"sky", 1 << 1, -1, false, false},
-                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false}};
+                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false},
+                                       {"cached", 1, -2, false, false}, {"live", 1, -3, false, false}};
             for (int i : pica::gpu::vr_live_translucent())
                 if (parts.size() < 24) parts.push_back({"draw" + std::to_string(i), 1, i, false, false});
             for (auto &pt : parts) {
@@ -1135,6 +1205,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             save_png(dumps[e], xr.dump_dir + "/" + dump + "_eye" + std::to_string(e) + ".png");
             SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[e]);
         }
+        if (hud_dump) {
+            save_png(hud_dump, xr.dump_dir + "/" + dump + "_hud.png", info.hud_w, info.hud_h);
+            SDL_ReleaseGPUTransferBuffer(xr.dev, hud_dump);
+        }
         for (auto &pd : part_dumps) {
             save_png(pd.tb, xr.dump_dir + "/" + dump + "_" + pd.name + ".png");
             SDL_ReleaseGPUTransferBuffer(xr.dev, pd.tb);
@@ -1146,6 +1220,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
             double(xr.diag_pos[0]),
             double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
+        LOG("[vr-dump] %s: hud strip %d, coins crop %.0f %.0f %.0fx%.0f, timer crop %.0f %.0f %.0fx%.0f", dump,
+            int(info.hud_strip), double(info.hud_left[0]), double(info.hud_left[1]), double(info.hud_left[2]),
+            double(info.hud_left[3]), double(info.hud_right[0]), double(info.hud_right[1]), double(info.hud_right[2]),
+            double(info.hud_right[3]));
         if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
     }
     return true;

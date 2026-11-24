@@ -16,9 +16,20 @@ struct VrLiveInfo {
     bool have_camera = false;
     float pau[9] = {};            // the game camera's position, target and up for that frame
     float clear[4] = {};          // the top screen's clear colour
-    SDL_GPUTexture *hud_tex = nullptr; // the frame's 2D draws, upright, transparent elsewhere
+    // the HUD atlas (vr_live_hud(true)): the top screen's 2D and overlay draws, upright, at
+    // HUD_SCALE pixels per 3DS pixel in its first 240 rows, and the lower screen's course strip
+    // (Star Medals, reserve item, lives, level) in the 40 rows under them; transparent elsewhere,
+    // premultiplied, with mipmaps
+    SDL_GPUTexture *hud_tex = nullptr;
     uint32_t hud_w = 0, hud_h = 0;
+    bool hud_strip = false; // the course strip is in it
+    // where the top screen's corner counters are in it (coins left, timer right): x, y, w, h in
+    // 3DS pixels of the upright top screen, w 0 when the counter isn't drawn
+    float hud_left[4] = {}, hud_right[4] = {};
 };
+
+inline constexpr int HUD_SCALE = 3;
+inline constexpr int HUD_TOP_W = 400, HUD_TOP_H = 240, HUD_STRIP_W = 294, HUD_STRIP_H = 40; // 3DS pixels
 
 struct VrPanel {
     SDL_GPUTexture *tex = nullptr;
@@ -27,6 +38,7 @@ struct VrPanel {
     float min_alpha = 1;   // at least this opaque (a dark backing behind a HUD)
     bool premultiplied = true;
     bool solid = false;    // a flat colour instead of a texture (the table's base)
+    bool mip = false;      // sample with mipmaps (the HUD atlas)
     float color[4] = {};
 };
 
@@ -36,7 +48,10 @@ void vr_live_enable(bool enable);
 SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth);
 // held from vr_live_begin to the submit: the game doesn't drop textures meanwhile
 void vr_live_lock(bool lock);
-// once per eye frame: takes the newest frame, uploads it if new, builds the HUD picture
+// the floating HUD: keep the lower screen's course strip (strip), and build the HUD atlas from
+// the next frames on (atlas: in a course; a menu's many 2D draws would only cost pipelines)
+void vr_live_hud(bool strip, bool atlas);
+// once per eye frame: takes the newest frame, uploads it if new, builds the HUD atlas
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
 // one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and
 // camera-centred directions to eye clip

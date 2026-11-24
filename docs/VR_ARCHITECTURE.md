@@ -111,7 +111,7 @@ The game's right-eye pass is still useful as a free correctness check. Replay th
 
 ### 4.3 HUD and menus
 
-- Course HUD (coins, timer, score, lives, plus the port's Star Medal and reserve row from `src/course_hud_gpu.inc`): the 2D draws of the top frame go to a HUD texture, shown on a slim panel standing at the far edge of the table and facing you. It stays readable without covering the level. The port already separates and arranges these draws for widescreen (`course_hud.h`, `course_hud_gpu.inc`), so the classifier exists.
+- Course HUD (coins, timer, score, lives, plus the port's Star Medal and reserve row from `src/course_hud_gpu.inc`): the game's own HUD sprites float over the table's far edge in a few small groups, at its depth, facing you. No monitor, no backing. Built in section 11, "The floating HUD".
 - Menus, the world map, cutscenes and the title: mono, on a flat panel in front of the table (the playbook's `StereoWanted` rule), with a one-shot log line naming why a scene went flat.
 
 ### 4.4 The touch screen: three options
@@ -244,7 +244,7 @@ Finding whose draw is whose. I logged every guest call and every draw the runtim
 - Each actor's models are drawn by `0x32fcec(draw object)`, called from `0x3369c8`. The draw object is the one at `*(actor+0x18)+0x18`. It loops over the actor's models (`+0x28` count, `+0x2c` array) and calls `0x32f44c` for each. In the walk I looked at, 321 of the 323 draws written to the frame buffer came right after a `0x32fcec` call on a kept actor's draw object. The other 2 came from `0x24d530`.
 - About 50 draws a frame run from command lists outside the frame buffers (`0x1755xxxx` to `0x1772xxxx`, the same addresses every frame). The frame buffer jumps into them. They're the game's own cached command lists.
 
-So the VR build wraps `0x32fcec`, reads the write pointer before and after it, and hands that span and the actor to the replay. The runtime records the guest address of each command word it processes. A draw belongs to the span holding the command that started it, or, for a draw in one of those cached lists, to the span holding the jump into it. Spans are kept for the last two walks, which covers both runs of a buffer.
+So the VR build wraps `0x32fcec`, reads the write pointer before and after it, and hands that span and the actor to the replay (per model since 2026-11-24, see below: the draw object turned out to be the class's). The runtime records the guest address of each command word it processes. A draw belongs to the span holding the command that started it, or, for a draw in one of those cached lists, to the span holding the jump into it. Spans are kept for the last two walks, which covers both runs of a buffer.
 
 The cache:
 
@@ -276,6 +276,24 @@ What makes a frozen actor change, and what the cache does about it. The premise 
 | Wake-up, pictures | A burst of 90 screenshots through the wake ticks (72 on, about 7 s of course time) with the capture camera on. With the cache the game runs fast enough to cover the wakes at ticks 82 to 144 now, but at this size a pop under a few units can't be seen anyway, so the numbers above are the real check | `burst_sheet.png` |
 | Replay identity, game camera, cached run | 0, 1, 3 and 1 differing pixels at the four points (start at tick 100, mid 130, ahead 240, far 370). The few pixels are on cached draws, which the capture keeps as raw triangles moved to the camera on the CPU where the frame drew them through `E` on the GPU | `report.json` per point |
 | Cached against live, same tick (`SM3DL_VR_CAPTURE_AT`, so both runs capture the same frame) | Same number of world draws and vertices at start and mid (338 and 348; 190,713 and 192,045), and within one draw at ahead and far. In the game camera's view and the orbit views 0.01 to 2.2% of the pixels differ by more than 8 levels. What differs: coins (they keep turning when drawn live and stand still in the cache, so a frozen coin can sit edge-on), one-pixel outlines on a few props, and the far waving flag | `cmp_<point>.png` (live, cached, difference x4) |
+
+### Per model, not per class (2026-11-24)
+
+On the Frame, actors near Mario didn't change on the table: coins stayed after they were collected, blocks didn't break, Goombas stood still. The cache was keyed by the wrong thing. The draw object at `*(actor+0x18)+0x18` belongs to the class, not the actor. One `0x32fcec` call draws every connected instance of a class: in 1-1 one call covers 32 `BlockBrickCoin`s, 20 `BlockQuestionCoin`s, 24 of each flower, and all the coins, signs and Goombas. A kept actor was mapped to its class's draw object, so once one instance of a class was cached, every call for that class was skipped and replaced by that one instance's frozen snapshot. Awake instances next to Mario vanished or froze, on the game's own screen as well as on the table, and a check every 30 walks drew the whole class live for one frame, so they flickered back now and then. That's also what the odd log lines were: a "Coin" whose span held 330 draws from many coins with centres 695 units apart, and `PukupukuLoopRail` "moving while frozen" because its awake siblings were.
+
+How the class draw is laid out: the draw object holds a list of material lists (`+0x28` count, `+0x2c` array), each with entries for every instance (`+0x0c` count, `+0x10` array). An entry's first word is the instance's own model, and `0x32f44c` draws each entry through `0x190f58(shape, model)`. A kept actor's model is the word in its `actor+0x14` block that's also in its class's lists (at `+0x58` to `+0x6c` in 1-1's classes); I found it by scanning both while the game ran (`SM3DL_VR_PROBE_MODELS`, a throwaway probe that's not in the build).
+
+The fix wraps `0x190f58` as well. Inside a class call, a kept actor's shapes get spans of their own and the rest of the call gets actor 0. Once its cache is ready its shapes are skipped and the cached draws go in where its first shape would have been. Each actor decides once per walk whether it's cached, checked or live, so its shapes can't split between live and cached within a frame. Two smaller things on the way: waking forgot only one of an actor's entries, and kept addresses from earlier scenes could point at a new, awake actor. Kept actors from two scenes back (the active camera counts scenes; a course's actors freeze while it loads, still under the map's camera) and kept addresses that now hold another class are forgotten.
+
+| Test | Result | Evidence |
+|---|---|---|
+| Whose draws are whose | The probe listed the class lists of 17 draw objects in 1-1 and the kept actors on each: every kept actor's model was in its class's lists, through its `actor+0x14` block | `game.log` of the probe run |
+| Pictures, the same input script on the old and new build, capture camera on (dist 1.6, pitch 40), screenshots every 30 ticks | Old: the arrow signs, the ? block, the brick blocks, the Goomba beside them and the coins in the stream are missing from the screen around Mario; the bricks flash in at one check frame and go again. New: all of them are there, the Goomba walks, the coins drift down the stream | `cmp_pts1.png`, `cmp_pts2.png`, `new_coin_sheet.png` |
+| Logic, the 622-tick script | New build against the plain course (`logic_0b`): identical on ticks 0 to 622 except 449 and 450, the respawn that comes out one of two ways anyway. The old build's run against the plain course: identical | `state_final.csv` |
+| Cache stats in 1-1 | 163 to 183 actors cached (234 to 266 draws), about 250 shapes skipped and 6 drawn live a walk, no inserts missed, nothing without P | `frozen cache tick` lines |
+| Cost, the 622-tick script on an idle PC, wall time over the same ticks (the `input script done` line) | Plain VR build (`SM3DL_VR_FROZEN=0`): 22.5 s, 27.6 logic ticks a second, about 137k vertices, 12 ms of command processing a frame. Cached per model: 27.1 s, 22.9 ticks a second, about 176k vertices, 16 ms. Emitting the cached draws costs about 0.2 ms a frame (`ms emitting` in the cache line). The 30-walk checks draw every cached actor live now and then; without them (`SM3DL_VR_DIAG_NOCHECK`, measuring only) it's 25.8 s and 164k vertices, so they're about a quarter of the gap. Most of the rest is frozen actors the cache never takes: 11 to 15 kept actors have no model in a class list (`FirstStepC`, `FirstStepD`, `TrickRoomA`, `SignBoard` in 1-1, plus map leftovers) and are drawn live every frame. My first numbers for this build (20 to 23 guest frames a second) were taken while another session ran a 12-job batch on the PC and aren't comparable | `p_plain4`, `p_diag`, `p_nocheck` `game.log` |
+| Kept actors with their own draw object | Most of the no-model actors in 1-1 have a different kind of draw object (vtable `0x3d7054`), drawn through `0x335704`, with room for one instance at +0x24 and allocated with the actor's own draw info. Those calls are the actor's alone, so they're cached and skipped as a whole now. In 1-1 that takes 4 actors (`FirstStepC`, `FirstStepD`, `TrickRoomA`, `SignBoard`); the 11 still listed are map leftovers not drawn in the course. Course time 26.9 s before, 26.7 s after, about 7k fewer vertices a frame; captures at the points-script ticks identical | `q_base`, `q_fix1b`, `pic_*` |
+| One check a walk in turn instead of every actor every 30 walks (not merged) | Course time 26.4 s, but the captures at three of the points-script ticks lost a grass tuft near the start (185 pixels at most, max difference 216), and the stats show no actor went live for moving, so I don't know why yet. Left out until that's understood | `pair_fix2_zoom.png` |
 
 ## 10. Fragment shader variants and the per-eye GPU budget (2026-11-24)
 
@@ -333,13 +351,15 @@ The first headset build put the eye inside the level: 0.45 m per 1000 units made
 - Why cut rather than fade: a fade would need the alpha in every fragment variant and would still show the rest of the level as a ghost around the table. Keeping only the sky gives a clean silhouette and costs nothing in the fragment stage.
 - The sky is the game's own dome, drawn from the head's centre at infinity. Everything else more than 30,000 units from the camera (the backdrop hills, distant clouds, a far flock of birds) is left out: drawn around the head at infinity it hung over the table as giant green pillars and a pink cluster. The dome is told apart by its centroid, which sits near the camera (a sphere around it), where backdrop pieces sit off to one side. Behind everything each course eye starts with a fill of the game's sky colour, the average of the top screen's top row eased in over about 2 s, so a gap in the dome never shows the clear colour.
 - The square stays put in the play space and the level turns and scrolls under it, following the camera's heading and target (smoothed as before).
-- The top screen stays on a small monitor, 24 cm wide, standing on the far edge's rim and leaning back about 26 degrees to face the seated head. The HUD-only picture still comes out empty, so the monitor shows the whole top screen for now, HUD included. At its first size (42 cm, hanging above the edge) it read as a stray picture in the scene.
+- The course HUD floats over the far edge (below). The old top-screen monitor, 24 cm wide on the far rim, is still there as `hud_mode=monitor`.
 
-What the stray HUD pieces were. The coin and timer counters on the ground near Mario are the course's 3D HUD: perspective draws with no depth target, drawn from outside any camera walk (the log's `src=3`), at the top corners of the game's screen. Their c86..c89 still holds a perspective P, so they passed as world geometry. Perspective draws without a depth test are their own kind now (overlay), kept in the frame and never drawn on the table; 5 to 15 a frame in 1-1. The dark translucent rectangle in the older dumps was the empty HUD-only panel with its dark backing (`hud_panel=2`); the monitor replaced it.
+What the stray HUD pieces were. The coin and timer counters on the ground near Mario are the course's 3D HUD: perspective draws with no depth target, drawn from outside any camera walk (the log's `src=3`), at the top corners of the game's screen. Their c86..c89 still holds a perspective P, so they passed as world geometry. Perspective draws without a depth test are their own kind now (overlay), kept in the frame and never drawn on the table; 5 to 15 a frame in 1-1. The dark translucent rectangle in the older dumps was the empty HUD-only panel with its dark backing (`hud_panel=2`). It was empty because it only took the 2D draws, and the counters aren't 2D (next section).
 
 The pale translucent sheet over the near ground was fog. The eyes take the fog's depth from the game's own camera (zs / w per vertex, vr_replay.hlsl), and the table draws raw triangles the game clipped, some with vertices behind its camera (w <= 0), where zs / w is garbage and whole triangles fog up white. Those vertices take the near plane's depth now. It wasn't any of the blended draws without depth writes: the f3 dumps drew each of those alone and none was the sheet.
 
 Every world draw, translucent ones included, gets the four sides, the floor and a ceiling (`table_ceiling`, 0.6 m above the top). A dump from 1.5 m straight above shows nothing past the table. What looks like overhang at the near corners in the seated dumps is walls cut flush at the table's edge, seen in perspective from above.
+
+2026-11-25: the frozen cache's draws get the same cut. They're `WORLD` draws whose way back to world space is the cache's `(P_cap V_cap)^-1`, and `draw_list` composes the planes with it like any other draw. I checked it because the step walls at the start of 1-1, the slab past the left side and the ? block off the right side looked like they hung over. The first dump of a run now also writes the left eye with only the cached draws (`yaw0_cached.png`) and with only the live ones (`yaw0_live.png`). In 1-1's start frame the walls and the slab are live; the cache holds the ? block and a grass tuft. A dump from 1 m straight above with the cut on and off (`above`, `abovenoedge`, view `0:-90:0:0.5:-0.6`) shows the cut working: off, the left walls reach about 0.1 m further out and the rest of the course runs on past the square. On, what's left past the square is the walls' height in perspective. They're about 20 cm tall, cut flush at the side plane, and their tops are nearer the eye than the table top, so from the seat they lean out past the edge. The ? block floats above the right edge, inside the square. Nothing changed in the cut. A lower `table_ceiling` would cut tall walls lower, but that changes the look, so I've left it at 0.6.
 
 ### Game frames in VR (2026-11-24)
 
@@ -364,6 +384,44 @@ So in VR the game draws 30 frames a second (`game_frames`, default 30). The 60 f
 
 Exactly 599 top frames drawn and 599 skipped every 10 s. Logic with the 622-tick input script (SM3DL_VR_SCRIPT, the state log keyed by tick from the script's start): 30 against 60 game frames, identical on every tick except 0 and 1, the course timer at load, the same split as section 10. The table's motion is 30 Hz now; head motion stays at 90.
 
+### The floating HUD (2026-11-24)
+
+The monitor was a poor stand-in for a HUD, so the course HUD now floats over the table's far edge as the game's own sprites, in small groups with no panel or frame behind them, like a scoreboard over a diorama.
+
+Why the HUD-only picture was empty. It only took the frame's 2D draws (w == 1), and in 1-1 there are only five of those: three full-screen quads at the screen's centre with no depth test (fades) and two strips at the edge. The coin counter and the timer are overlay draws, 10 perspective sprites at the top corners (the f6 draw log, `[vr-draw] ... overlay ... ndc=0.86 ±0.7`). So the HUD texture now takes the overlay draws and the 2D draws.
+
+How it's built (`vr_live_begin`, `src/vr_live_gpu.inc`):
+
+- One atlas, 1200x840, made once per new game frame while a course shows. Its top 1200x720 is the top screen's overlay and 2D draws re-rendered at 3x in the game's own clip space (a quarter turn to upright, as the 2D draws had), so the sprites are rasterised at 3x, not scaled up from 400x240.
+- Under it, 882x120, is the lower screen's course strip that the widescreen layout already builds (`course_hud_gpu.inc`: Star Medals, the reserve item with its 3D model, lives, the level label), turned upright. The headset turns the strip on (`enable_course_hud`) every frame in floating mode. The strip only publishes on lower-screen frames that drew it, so the last one is held for 0.3 s.
+- Into the transparent atlas the sprites blend with a source alpha factor of one, so it comes out premultiplied, like the strip.
+- It has mipmaps and the HUD quads sample it trilinearly. Each eye has about 600 pixels per radian at its centre (10.5 per degree), so from the seat a 3x texel is smaller than an eye pixel; without mips the digits would shimmer.
+
+The groups, cropped from the atlas by 3DS pixel rectangles (`vr_xr.cpp`, render_eyes):
+
+| Group | Crop | Size at hud_scale 1 | Centre x |
+|---|---|---|---|
+| Left: coins, lives under them | top: the coin counter's overlay draws (4,0 64x33 in 1-1); strip 140,0 78x40 | 9.8 x 9.1 cm | -0.281 m |
+| Middle: Star Medals and the reserve item | strip 0,0 134x40 | 16.8 x 5.0 cm | 0 |
+| Right: timer | top: the timer's overlay draws (313,0 86x33 in 1-1) | 10.8 x 4.1 cm | +0.276 m |
+
+The top crops follow the counters (2026-11-25). Each frame, every overlay draw's extent on the screen goes through the atlas pass's quarter turn, and the small ones near the top are taken, left half for the coins and right half for the timer, with a pixel of margin. When the game hides the coin counter, as it does while Mario runs, the left group is just the lives. The strip crops stay fixed, since `course_hud_gpu.inc` puts each part at a fixed place along the strip (in 1-1 the medals are at 5 to 78, the reserve slot at 96 to 126, the lives at 157 to 208 and the level label at 225 to 286).
+
+What was wrong before 2026-11-25. The first build's groups took the lower screen's green bar and its level label, and the middle group never showed:
+
+- The lower screen draws into the same 400-row target as the top screen, so its draws came along with the top frame's (30 "hud" draws a frame instead of 5). The atlas drew the whole lower screen, stretched to 400 wide, under the counters, and the fixed crops cut "W1-1" and its bar in half. Draws whose viewport is the lower screen's are dropped from the frame now. That also keeps the reserve item's model, which is drawn on the lower screen, off the table.
+- The strip never reached the atlas. With `game_frames` 30 the skipped frame's lower transfer publishes no strip (nothing was drawn) a moment after the drawn one publishes it, before the headset reads it. The strip is taken at the transfer that publishes it (`vrl_lcd`) and held for 0.3 s.
+- Once it did, the atlas pass's scissor still cut it off: `draw_list` leaves it at the top screen's 720 rows. The strip draw sets its own now.
+
+Evidence: run `h2` of 1843f31, the atlas (`yaw0_hud.png`) and the HUD cropped from every eye dump at full resolution (`crops/`). A dump line gives the crops and whether the strip was in (`[vr-dump] <name>: hud strip 1, coins crop ...`).
+
+- 1.25 mm per 3DS pixel (`hud_scale` 1). The counters' digits are about 17 pixels tall, 21 mm, about 1.1 degrees from the seat, and a line of the counter is about 2.2 degrees. The floor I aimed for was 0.5 degrees a line.
+- The groups' top edges sit 0.14 m above the table top (`hud_height`), 0.03 m behind the far edge (`hud_distance`), so they're at the far edge's depth and don't fight the stereo. Each group turns about world up to face the head and leans back to face it (about 20 degrees at the default table). From the seat their lower edge is about 3 degrees above the far edge, clear of the table top; only scenery taller than about 14 cm right at the far edge sits behind them.
+- The groups go with the table (its distance, height and size), not with the head. The level near the far edge still depth-tests against them.
+- The quads are drawn with the panel pipeline after the table, with no backing (`min_alpha` 0).
+
+`hud_mode=monitor` brings back the old monitor and `hud_mode=off` shows none. Menus, the pause and the course map stay on the flat panels.
+
 ### Keys and defaults
 
 In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
@@ -382,7 +440,10 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | eye_rate | 0 | 0 draws every frame; 60 draws every other frame at 120 Hz |
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
 | snap_angle | 30 | degrees per table snap turn |
-| hud_panel | 1 | 1 the top screen as a monitor, 2 the HUD-only picture, 0 none |
+| hud_mode | floating | floating: the course HUD over the far edge; monitor: the whole top screen on a small monitor there; off |
+| hud_height | 0.14 | metres from the table top to the HUD's top edge |
+| hud_distance | 0.03 | metres behind the table's far edge |
+| hud_scale | 1.0 | 1 is 1.25 mm per 3DS pixel |
 
 ### Controls
 
@@ -413,4 +474,4 @@ Seated, about 10 minutes in 1-1:
 3. Move your head side to side and lean in. The level should hold still on the table with solid depth, no swimming.
 4. Play the first half of 1-1. Note anything that pops, flickers or floats off the table, and the pale sheet at the near edge.
 5. Try the left grip with the right stick for scale and height, and snap turns, and say which settings felt right (they're in `vr.ini` afterwards).
-6. Tell me if the monitor at the far edge is readable and whether you'd rather have the HUD somewhere else.
+6. Check the HUD over the far edge: coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Pick up a few coins and a power-up you can keep in reserve, and say whether the numbers read at a glance from the seat, whether the groups sit at the right height and distance, and whether they get in the way of the level near the far edge (`hud_height`, `hud_distance` and `hud_scale` in `vr.ini`).
