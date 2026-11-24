@@ -102,7 +102,9 @@ struct Frame {
 std::mutex vbuf_lock;
 std::vector<std::pair<SDL_GPUBuffer *, uint32_t>> vbuf_free;
 
+void give_verts(std::vector<GpuVertex> &v);
 Frame::~Frame() {
+    if (verts.capacity()) give_verts(verts);
     for (LiveDraw &d : draws) {
         if (d.lut && d.lut_own) lut_give(d.lut);
         else if (d.lut) unpin(d.lut);
@@ -169,11 +171,27 @@ void apply(const double *m, const float *p, double out[4]) {
 }
 
 size_t last_verts = 0;
+std::mutex verts_lock;
+std::vector<std::vector<GpuVertex>> verts_pool; // emptied vertex vectors that keep their capacity
 void start_frame() {
     building = std::make_unique<Frame>();
     building->serial = ++serial;
+    {
+        std::lock_guard lk(verts_lock);
+        if (!verts_pool.empty()) {
+            building->verts.swap(verts_pool.back());
+            verts_pool.pop_back();
+        }
+    }
+    building->verts.clear();
     building->verts.reserve(last_verts + last_verts / 8);
     pending.clear();
+}
+void give_verts(std::vector<GpuVertex> &v) {
+    v.clear();
+    std::lock_guard lk(verts_lock);
+    if (verts_pool.size() < 3) verts_pool.push_back(std::move(v));
+    else std::vector<GpuVertex>().swap(v);
 }
 // SM3DL_VR_LIVE_FILE=<path> (measuring only): keep frames only while the file exists
 std::string live_file;
@@ -240,13 +258,12 @@ void vrl_end_draw(bool pushed) {
     std::memcpy(d.depth_map, r.depth_map, sizeof d.depth_map);
     d.stencil_ref = r.stencil_ref;
     d.blend_const = r.blend_const;
-    if (d.kind == vrl::OTHER) {
-        // 2D: every vertex at w == 1 (the HUD, text); else a draw without a usable P (left out)
-        bool flat = true;
-        for (uint32_t i = 0; i < std::min<uint32_t>(d.count, 6) && flat; i++)
-            flat = std::fabs(f.verts[d.first + i].pos[3] - 1.0f) < 1e-4f;
-        if (flat) d.kind = vrl::HUD;
-    }
+    // 2D: its vertices at w == 1 (the HUD, text), whatever P the uniforms hold (the course's
+    // HUD draws keep it in c86..c89); a draw that isn't 2D and has no usable P is left out
+    bool flat = true;
+    for (uint32_t i = 0; i < std::min<uint32_t>(d.count, 6) && flat; i++)
+        flat = std::fabs(f.verts[d.first + i].pos[3] - 1.0f) < 1e-4f;
+    if (flat) d.kind = vrl::HUD;
     if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
         // the sky: a sphere around the camera, far out, every vertex at about the same distance
         const float *cam = vrl::walk_pau;
@@ -700,8 +717,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
                 vrl::stats.upload_bytes += bytes;
             }
             if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
-            f.verts.clear();
-            f.verts.shrink_to_fit();
+            vrl::give_verts(f.verts);
         }
     }
     // pipelines, once per eye frame (both eyes use the same)
