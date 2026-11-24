@@ -34,6 +34,7 @@ struct Draw {
     int pass = 0, batch_index = -1;
     bool pending = false;
     SDL_GPUTexture *lut = nullptr; // the lighting and fog tables this draw's batch used
+    bool cached = false; // a frozen actor's draw from the cache: raw only, moved to this camera
 };
 
 struct Event {
@@ -275,7 +276,7 @@ void write_capture() {
                      "\"wdepth\":%d,\"depth_map\":[%.9g,%.9g],\"refit\":%d,\"refit_m\":[%.9g,%.9g,%.9g,%.9g],\"ky\":%.9g,"
                      "\"viewport\":[%.6g,%.6g,%.6g,%.6g],\"scissor\":[%d,%d,%d,%d],\"tex\":[%llu,%llu,%llu],"
                      "\"tex_surface\":[%d,%d,%d],\"lighting\":%d,\"fog\":%d,"
-                     "\"raw_at\":%llu,\"raw_n\":%zu,\"fin_at\":%llu,\"fin_n\":%zu,\"has_in\":%d,\"out0\":[%.9g,%.9g,%.9g,%.9g],\"in0\":[",
+                     "\"cached\":%d,\"raw_at\":%llu,\"raw_n\":%zu,\"fin_at\":%llu,\"fin_n\":%zu,\"has_in\":%d,\"out0\":[%.9g,%.9g,%.9g,%.9g],\"in0\":[",
                      i, d.pass, surface_id(d.rec.color), surface_id(d.rec.depth), d.cull, d.vs_entry, int(k.blend), k.blend_cfg,
                      int(k.color_mask), int(k.depth_test), int(k.depth_func), int(k.depth_write), int(k.stencil),
                      int(k.stencil_func), int(k.stencil_fail), int(k.stencil_zfail), int(k.stencil_zpass),
@@ -284,7 +285,7 @@ void write_capture() {
                      d.rec.viewport.x, d.rec.viewport.y, d.rec.viewport.w, d.rec.viewport.h, d.rec.scissor.x, d.rec.scissor.y,
                      d.rec.scissor.w, d.rec.scissor.h, (unsigned long long)(uintptr_t)d.rec.tex[0],
                      (unsigned long long)(uintptr_t)d.rec.tex[1], (unsigned long long)(uintptr_t)d.rec.tex[2], tex_surface[0],
-                     tex_surface[1], tex_surface[2], d.rec.fu.flags[0] & 1, (d.rec.fu.flags[0] >> 1) & 1,
+                     tex_surface[1], tex_surface[2], d.rec.fu.flags[0] & 1, (d.rec.fu.flags[0] >> 1) & 1, int(d.cached),
                      (unsigned long long)raw_at, d.raw.size(), (unsigned long long)fin_at, d.fin.size(), int(d.has_in),
                      d.out0[0], d.out0[1], d.out0[2], d.out0[3]);
         for (int r = 0; r < 16; r++)
@@ -633,4 +634,543 @@ void vr_transfer(Surface *src, bool top, bool right_eye) {
     if (top) vr::lefts++;
     // done after the right eye that follows the first left transfer, or at a second left transfer
     if ((right_eye && vr::lefts >= 1) || vr::lefts >= 2) vr::finish();
+}
+
+// The frozen-actor cache (src/vr_camera.cpp has the game side).
+//
+// The game tells it, per draw walk, the camera view and the command buffer span each actor's
+// models were written to (vr_cache_span), and for an actor that is cached, the point in the buffer
+// where its models would have gone (vr_cache_insert). A draw belongs to the span holding the
+// command that started it; one started from a model's own cached command list belongs to the span
+// holding the jump into it. An actor flagged for capture gets every draw of one run of its span
+// kept: the state as drawn, the triangles before the CPU cull, the lighting and fog tables, its
+// projection (c86..c89) and the walk's view. Its raw triangles go to a GPU buffer of their own once.
+// From then on the walk skips it, and at the first draw of a run at or past its insertion point
+// its draws go into the batch through the replay vertex stage with
+//   E = refit * P_now * V_now * V_cap^-1 * P_cap^-1
+// so they land where the game would have drawn them from the current camera, culled on the GPU.
+namespace vrc {
+
+struct Span {
+    uint32_t lo, hi, actor;
+    bool capture, compare; // keep its draws; or check them against its cache (it just woke)
+};
+struct Insert {
+    uint32_t at, actor;
+};
+struct Walk {
+    uint64_t gen = 0;
+    float view[12] = {};
+    std::vector<Span> spans;
+    std::vector<Insert> ins;
+    uint32_t lo = ~0u, hi = 0;
+    uint64_t cursor_run = 0;
+    size_t cursor = 0;
+    uint32_t run_max = 0; // the furthest command of it a draw came from in the current run
+    Surface *last_color = nullptr, *last_depth = nullptr; // the targets of its last draw in this run
+};
+struct CDraw {
+    DrawRec rec;
+    PipelineKey key;
+    uint32_t cull = 0;
+    float p[16] = {}, refit[16] = {};
+    float f[96][4];
+    std::vector<GpuVertex> raw;
+    SDL_GPUBuffer *vbuf = nullptr;
+    SDL_GPUTexture *lut = nullptr;
+    bool lut_pending = true;
+};
+struct Entry {
+    int state = 1; // 1 capturing, 2 ready, 3 can't be cached (stays live)
+    uint64_t run = 0;
+    float view[12] = {};
+    std::vector<CDraw> draws;
+};
+
+std::recursive_mutex lock;
+std::deque<Walk> walks;
+uint64_t run = 0;
+std::unordered_map<uint32_t, Entry> entries;
+// actors that just woke: their cache, to check the first live draws against it
+struct Woke {
+    Entry e;
+    size_t next = 0;
+    uint64_t run = 0;
+    uint32_t compared = 0, mismatched = 0, vertices = 0;
+    double max_delta = 0, sum_delta = 0;
+};
+std::unordered_map<uint32_t, Woke> woken;
+bool building_compare = false;
+std::vector<Entry> graveyard; // dropped entries whose GPU objects go at the next safe point
+CDraw building;
+uint32_t building_actor = 0;
+bool building_valid = false;
+// the span of the last jump into a list outside the walks (a model's own cached commands), by value
+uint64_t jump_gen = 0, gen = 0;
+Span jump_span{};
+bool jump_has_span = false;
+float p_now[16] = {};
+bool have_p_now = false;
+struct Stats {
+    uint64_t frozen_draws = 0, other_span_draws = 0, loose_draws = 0, captured = 0, inserted_actors = 0,
+             inserted_draws = 0, missed = 0, size_skips = 0, dead_textures = 0, no_p = 0, at_end = 0;
+} stats;
+
+void mat_mul(const float *a, const float *b, float *out) {
+    float r[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++) s += a[i * 4 + k] * b[k * 4 + j];
+            r[i * 4 + j] = s;
+        }
+    std::memcpy(out, r, sizeof r);
+}
+bool mat_inv(const float *m, float *out) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : double(j - 4 == i);
+    for (int c = 0; c < 4; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 4; r++)
+            if (std::fabs(a[r][c]) > std::fabs(a[piv][c])) piv = r;
+        if (std::fabs(a[piv][c]) < 1e-12) return false;
+        if (piv != c)
+            for (int j = 0; j < 8; j++) std::swap(a[c][j], a[piv][j]);
+        double d = a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] /= d;
+        for (int r = 0; r < 4; r++)
+            if (r != c) {
+                double f = a[r][c];
+                for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+            }
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out[i * 4 + j] = float(a[i][j + 4]);
+    return true;
+}
+void view4(const float *v12, float *out) {
+    std::memcpy(out, v12, 12 * sizeof(float));
+    out[12] = out[13] = out[14] = 0, out[15] = 1;
+}
+// rows 86..89 of the uniform file as a projection (1-1's P), if they are one: its last row takes
+// eye-space z to w (0 0 -1 0)
+template <class F> bool projection_at(const F &f, float out[16]) {
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) out[r * 4 + c] = f[86 + r][c];
+    return std::fabs(out[12]) < 1e-4f && std::fabs(out[13]) < 1e-4f && std::fabs(out[14] + 1) < 1e-3f &&
+           std::fabs(out[15]) < 1e-4f && std::fabs(out[0]) + std::fabs(out[1]) > 1e-3f;
+}
+
+Walk *walk_of(uint64_t g) {
+    for (auto &w : walks)
+        if (w.gen == g) return &w;
+    return nullptr;
+}
+
+// the walk a command word is in and its span there (null between spans), newest walk first
+bool find(uint32_t w, Walk *&walk, const Span *&span) {
+    for (auto it = walks.rbegin(); it != walks.rend(); ++it) {
+        if (w < it->lo || w >= it->hi + 0x1000) continue;
+        auto &sp = it->spans;
+        auto s = std::upper_bound(sp.begin(), sp.end(), w, [](uint32_t x, const Span &a) { return x < a.lo; });
+        walk = &*it;
+        span = nullptr;
+        if (s != sp.begin() && w < (s - 1)->hi) span = &*(s - 1);
+        return true;
+    }
+    return false;
+}
+
+void release(Entry &e) {
+    for (CDraw &d : e.draws) {
+        if (d.vbuf) SDL_ReleaseGPUBuffer(dev, d.vbuf);
+        if (d.lut) SDL_ReleaseGPUTexture(dev, d.lut);
+    }
+    e.draws.clear();
+}
+
+} // namespace vrc
+
+void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface *depth);
+
+// run_command_list, before and after a run
+void vr_cache_run(bool start) {
+    std::lock_guard lk(vrc::lock);
+    if (start) {
+        vrc::run++;
+        vrc::jump_gen = 0, vrc::jump_has_span = false;
+        for (auto &e : vrc::graveyard) vrc::release(e);
+        vrc::graveyard.clear();
+        for (auto &[a, w] : vrc::woken)
+            for (auto &d : w.e.draws) {
+                if (d.vbuf) SDL_ReleaseGPUBuffer(dev, d.vbuf), d.vbuf = nullptr;
+                if (d.lut) SDL_ReleaseGPUTexture(dev, d.lut), d.lut = nullptr;
+            }
+        return;
+    }
+    vrc::building_valid = false;
+    // inserts after the walk's last live draw: they go in after it, into the same targets
+    for (auto &w : vrc::walks) {
+        if (w.cursor_run != vrc::run || !w.last_color) continue;
+        while (w.cursor < w.ins.size()) {
+            auto it = vrc::entries.find(w.ins[w.cursor++].actor);
+            if (it != vrc::entries.end() && it->second.state == 2) vr_cache_emit(it->second, w, w.last_color, w.last_depth);
+        }
+        vrc::stats.at_end++;
+    }
+    for (auto &[actor, e] : vrc::entries)
+        if (e.state == 1 && e.run == vrc::run) e.state = 2;
+    for (auto it = vrc::woken.begin(); it != vrc::woken.end();) {
+        auto &w = it->second;
+        if (w.run != vrc::run) {
+            ++it;
+            continue;
+        }
+        LOG("vr: woke %08x: %u of %zu cached draws checked against its first live ones, %u with other triangle counts, "
+            "%u vertices, world distance max %.3f mean %.4f",
+            it->first, w.compared, w.e.draws.size(), w.mismatched, w.vertices, w.max_delta,
+            w.vertices ? w.sum_delta / w.vertices : 0.0);
+        it = vrc::woken.erase(it);
+    }
+    // a span this run went past without a draw: an actor with nothing to draw is cached as nothing
+    for (auto &w : vrc::walks) {
+        if (w.cursor_run == vrc::run) vrc::stats.missed += w.ins.size() - w.cursor;
+        if (!w.run_max) continue;
+        for (const auto &s : w.spans) {
+            if (!s.capture || s.hi > w.run_max) continue;
+            auto [it, fresh] = vrc::entries.try_emplace(s.actor);
+            if (it->second.state == 1 && it->second.run == 0) it->second.state = 2;
+        }
+        w.run_max = 0;
+    }
+}
+
+// a command buffer jump from command word `w`: draws in the list it starts belong to w's span
+void vr_cache_jump(uint32_t w) {
+    std::lock_guard lk(vrc::lock);
+    vrc::Walk *walk;
+    const vrc::Span *span;
+    if (vrc::find(w, walk, span)) {
+        vrc::jump_gen = walk->gen, vrc::jump_has_span = span != nullptr;
+        if (span) vrc::jump_span = *span;
+    }
+}
+
+// begin_draw, once the pipeline is known: whose draw this is, and the start of a cached draw
+void vr_cache_note_key(const PipelineKey &k) {
+    std::lock_guard lk(vrc::lock);
+    vrc::building_valid = false;
+    float p[16];
+    if (vrc::projection_at(vs.f, p)) std::memcpy(vrc::p_now, p, sizeof p), vrc::have_p_now = true;
+    if (vrc::walks.empty()) return;
+    vrc::Walk *walk = nullptr;
+    const vrc::Span *span = nullptr;
+    bool direct = vrc::find(vr_cmd_word, walk, span);
+    if (!direct) walk = vrc::walk_of(vrc::jump_gen), span = vrc::jump_has_span ? &vrc::jump_span : nullptr;
+    if (!walk) return;
+    if (direct) walk->run_max = std::max(walk->run_max, vr_cmd_word);
+    if (!span) {
+        vrc::stats.loose_draws++;
+        return;
+    }
+    if (!span->actor) {
+        vrc::stats.other_span_draws++;
+        return;
+    }
+    vrc::stats.frozen_draws++;
+    if (span->compare) {
+        auto w = vrc::woken.find(span->actor);
+        if (w == vrc::woken.end() || (w->second.run && w->second.run != vrc::run)) return;
+        w->second.run = vrc::run;
+        vrc::CDraw &d = vrc::building;
+        d = vrc::CDraw{};
+        if (!vrc::projection_at(vs.f, d.p)) return;
+        std::memcpy(d.f[0], walk->view, sizeof walk->view); // the live view, for the check
+        vrc::building_actor = span->actor;
+        vrc::building_compare = vrc::building_valid = true;
+        return;
+    }
+    if (!span->capture) return;
+    auto [it, fresh] = vrc::entries.try_emplace(span->actor);
+    vrc::Entry &e = it->second;
+    if (e.state != 1 || (e.run && e.run != vrc::run)) return;
+    if (!e.run) e.run = vrc::run, std::memcpy(e.view, walk->view, sizeof e.view);
+    vrc::CDraw &d = vrc::building;
+    d = vrc::CDraw{};
+    d.key = k;
+    d.cull = cur_cull;
+    if (!vrc::projection_at(vs.f, d.p)) {
+        vrc::stats.no_p++;
+        e.state = 3; // not a perspective draw with 1-1's layout: leave the actor live
+        return;
+    }
+    for (int r = 0; r < 96; r++)
+        for (int c = 0; c < 4; c++) d.f[r][c] = vs.f[r][c];
+    vrc::building_actor = span->actor;
+    vrc::building_compare = false;
+    vrc::building_valid = true;
+}
+
+namespace vrc {
+// a raw vertex's world position, through (P V)^-1
+void to_world(const float *pv_inv, const GpuVertex &g, double out[3]) {
+    double q[4];
+    for (int i = 0; i < 4; i++)
+        q[i] = double(pv_inv[i * 4]) * g.pos[0] + double(pv_inv[i * 4 + 1]) * g.pos[1] + double(pv_inv[i * 4 + 2]) * g.pos[2] +
+               double(pv_inv[i * 4 + 3]) * g.pos[3];
+    for (int i = 0; i < 3; i++) out[i] = q[3] != 0 ? q[i] / q[3] : 0;
+}
+bool pv_inverse(const float *p, const float *view12, float *out) {
+    float v[16], pv[16];
+    view4(view12, v);
+    mat_mul(p, v, pv);
+    return mat_inv(pv, out);
+}
+} // namespace vrc
+
+void vr_cache_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2) {
+    if (!vrc::building_valid) return;
+    vrc::building.raw.push_back(vr::raw_vertex(v0));
+    vrc::building.raw.push_back(vr::raw_vertex(v1));
+    vrc::building.raw.push_back(vr::raw_vertex(v2));
+}
+
+// end_draw: the cached draw is complete
+void vr_cache_end_draw(bool drawn) {
+    std::lock_guard lk(vrc::lock);
+    if (!vrc::building_valid) return;
+    vrc::building_valid = false;
+    if (vrc::building_compare) {
+        auto w = vrc::woken.find(vrc::building_actor);
+        if (w == vrc::woken.end()) return;
+        vrc::Woke &k = w->second;
+        if (k.next >= k.e.draws.size()) return;
+        const vrc::CDraw &c = k.e.draws[k.next++];
+        const vrc::CDraw &d = vrc::building;
+        k.compared++;
+        if (c.raw.size() != d.raw.size()) {
+            k.mismatched++;
+            return;
+        }
+        float live_inv[16], cap_inv[16];
+        if (!vrc::pv_inverse(d.p, d.f[0], live_inv) || !vrc::pv_inverse(c.p, k.e.view, cap_inv)) return;
+        for (size_t i = 0; i < d.raw.size(); i++) {
+            double a[3], b[3];
+            vrc::to_world(live_inv, d.raw[i], a);
+            vrc::to_world(cap_inv, c.raw[i], b);
+            double dist = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+            k.max_delta = std::max(k.max_delta, dist), k.sum_delta += dist, k.vertices++;
+        }
+        return;
+    }
+    auto it = vrc::entries.find(vrc::building_actor);
+    if (it == vrc::entries.end() || it->second.state != 1) return;
+    vrc::CDraw &d = vrc::building;
+    if (!drawn && d.raw.empty()) return;
+    d.rec = cur;
+    float r[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    if (cur_refit) r[0] = refit_ax, r[3] = refit_bx, r[5] = refit_ay, r[7] = refit_by;
+    std::memcpy(d.refit, r, sizeof r);
+    it->second.draws.push_back(std::move(d));
+    vrc::stats.captured++;
+}
+
+// the textures alive now, looked up once a run; the ones the cache draws count as used
+uint64_t alive_run = 0;
+std::unordered_map<SDL_GPUTexture *, CachedTexture *> alive;
+// flush, before the batch's draws: the lighting and fog tables the cached draws were drawn with
+void vr_cache_before_draws(SDL_GPUCommandBuffer *cmd) {
+    std::lock_guard lk(vrc::lock);
+    alive_run = 0; // the flush may trim textures: look them up again
+    for (auto &[actor, e] : vrc::entries)
+        for (auto &d : e.draws) {
+            if (!d.lut_pending) continue;
+            d.lut = make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureLocation from{}, to{};
+            from.texture = lut_tex, to.texture = d.lut;
+            SDL_CopyGPUTextureToTexture(copy, &from, &to, 256, 25, 1, false);
+            SDL_EndGPUCopyPass(copy);
+            d.lut_pending = false;
+        }
+}
+
+bool vr_cache_texture_alive(SDL_GPUTexture *t) {
+    if (!t || t == dummy_tex) return true;
+    if (alive_run != vrc::run) {
+        alive_run = vrc::run;
+        alive.clear();
+        for (auto &[key, c] : textures) alive[c.tex] = &c;
+        for (auto &s : surfaces) alive[s->tex] = nullptr;
+    }
+    auto it = alive.find(t);
+    if (it == alive.end()) return false;
+    if (it->second) it->second->last_used = use_clock; // still drawn, by the cache
+    return true;
+}
+
+void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface *depth) {
+    float v_now[16], v_cap[16], v_cap_inv[16];
+    vrc::view4(walk.view, v_now);
+    vrc::view4(e.view, v_cap);
+    if (!vrc::mat_inv(v_cap, v_cap_inv)) return;
+    vrc::stats.inserted_actors++;
+    for (vrc::CDraw &d : e.draws) {
+        if (d.lut_pending || d.raw.empty()) continue;
+        if ((d.rec.depth != nullptr) != (depth != nullptr) || d.rec.color->tw != color->tw || d.rec.color->th != color->th) {
+            vrc::stats.size_skips++;
+            continue;
+        }
+        bool alive = true;
+        for (int u = 0; u < 3; u++) alive = alive && vr_cache_texture_alive(d.rec.tex[u]);
+        if (!alive) {
+            vrc::stats.dead_textures++;
+            e.state = 3; // a texture it used is gone: let the game draw it again
+            return;
+        }
+        if (!d.vbuf) {
+            uint32_t bytes = uint32_t(d.raw.size() * sizeof(GpuVertex));
+            SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, bytes, 0};
+            d.vbuf = SDL_CreateGPUBuffer(dev, &bi);
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes, 0};
+            SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(dev, &tbi);
+            if (!d.vbuf || !tb) {
+                if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
+                e.state = 3;
+                return;
+            }
+            std::memcpy(SDL_MapGPUTransferBuffer(dev, tb, false), d.raw.data(), bytes);
+            SDL_UnmapGPUTransferBuffer(dev, tb);
+            SDL_GPUCommandBuffer *cmd = acquire_commands();
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTransferBufferLocation from{tb, 0};
+            SDL_GPUBufferRegion to{d.vbuf, 0, bytes};
+            SDL_UploadToGPUBuffer(copy, &from, &to, false);
+            SDL_EndGPUCopyPass(copy);
+            submit_commands(cmd);
+            SDL_ReleaseGPUTransferBuffer(dev, tb);
+        }
+        float p_inv[16], m[16];
+        if (!vrc::mat_inv(d.p, p_inv)) continue;
+        // E = refit * P_now * V_now * V_cap^-1 * P_cap^-1 (m is E without the refit, for the capture)
+        const float *pn = vrc::have_p_now ? vrc::p_now : d.p;
+        vrc::mat_mul(v_cap_inv, p_inv, m);
+        vrc::mat_mul(v_now, m, m);
+        vrc::mat_mul(pn, m, m);
+        DrawRec r = d.rec;
+        r.color = color, r.depth = depth;
+        r.pipeline = vr::replay_pipeline(d.key, d.cull, 0);
+        r.first = 0, r.count = uint32_t(d.raw.size());
+        r.match = 0, r.tris = 0, r.ifirst = 0, r.interpolated = false, r.hud_part = 0;
+        r.pause_sprite = r.hide_pause_title = false;
+        r.vr_vbuf = d.vbuf, r.vr_lut = d.lut;
+        vrc::mat_mul(d.refit, m, r.vr_eye);
+        batch.push_back(r);
+        vrc::stats.inserted_draws++;
+        if (vr::capturing) { // the capture keeps it as a raw draw already moved to this camera
+            vr::Draw c{};
+            c.rec = r;
+            c.key = d.key, c.cull = d.cull, c.vs_entry = 0;
+            c.refit = d.refit[0] != 1 || d.refit[3] != 0 || d.refit[5] != 1 || d.refit[7] != 0;
+            c.refit_m[0] = d.refit[0], c.refit_m[1] = d.refit[3], c.refit_m[2] = d.refit[5], c.refit_m[3] = d.refit[7];
+            std::memcpy(c.f, d.f, sizeof c.f);
+            for (int row = 0; row < 4; row++)
+                for (int col = 0; col < 4; col++) c.f[86 + row][col] = pn[row * 4 + col];
+            c.raw = d.raw;
+            for (GpuVertex &g : c.raw) {
+                float q[4];
+                for (int i = 0; i < 4; i++)
+                    q[i] = m[i * 4] * g.pos[0] + m[i * 4 + 1] * g.pos[1] + m[i * 4 + 2] * g.pos[2] + m[i * 4 + 3] * g.pos[3];
+                std::memcpy(g.pos, q, sizeof q);
+            }
+            c.pass = vr::pass, c.lut = d.lut, c.cached = true;
+            if (size_t(vr::pass) >= vr::cameras.size()) vr::cameras.resize(size_t(vr::pass) + 1);
+            vr::surface_id(color), vr::surface_id(depth);
+            vr::draws.push_back(std::move(c));
+            vr::Event ev{0};
+            ev.draw = int(vr::draws.size()) - 1;
+            vr::events.push_back(ev);
+        }
+    }
+}
+
+// begin_draw, once the live draw's targets are known: cached actors due at this point go first
+void vr_cache_insert_due(Surface *color, Surface *depth) {
+    std::lock_guard lk(vrc::lock);
+    if (vrc::walks.empty()) return;
+    vrc::Walk *walk = nullptr;
+    const vrc::Span *span = nullptr;
+    uint32_t w = vr_cmd_word;
+    if (!vrc::find(w, walk, span)) {
+        walk = vrc::walk_of(vrc::jump_gen);
+        if (!walk) return;
+        w = vrc::jump_has_span ? vrc::jump_span.lo : walk->lo;
+    }
+    if (walk->cursor_run != vrc::run) walk->cursor_run = vrc::run, walk->cursor = 0;
+    walk->last_color = color, walk->last_depth = depth;
+    while (walk->cursor < walk->ins.size() && walk->ins[walk->cursor].at <= w) {
+        auto it = vrc::entries.find(walk->ins[walk->cursor++].actor);
+        if (it != vrc::entries.end() && it->second.state == 2) vr_cache_emit(it->second, *walk, color, depth);
+    }
+}
+
+void vr_cache_log_impl(uint32_t tick) {
+    std::lock_guard lk(vrc::lock);
+    int states[4] = {};
+    size_t draws = 0, verts = 0;
+    for (auto &[a, e] : vrc::entries) {
+        states[e.state & 3]++;
+        draws += e.draws.size();
+        for (auto &d : e.draws) verts += d.raw.size();
+    }
+    auto &s = vrc::stats;
+    LOG("vr: frozen cache tick %u: %d capturing, %d cached (%zu draws, %zu vertices), %d left live | since the last: "
+        "draws in frozen spans %llu, in other spans %llu, outside any span %llu; captured %llu; inserted %llu actors, %llu "
+        "draws (%llu runs ended with some); %llu inserts missed, %llu size skips, %llu dead textures, %llu without P",
+        tick, states[1], states[2], draws, verts, states[3], (unsigned long long)s.frozen_draws,
+        (unsigned long long)s.other_span_draws, (unsigned long long)s.loose_draws, (unsigned long long)s.captured,
+        (unsigned long long)s.inserted_actors, (unsigned long long)s.inserted_draws, (unsigned long long)s.at_end, (unsigned long long)s.missed,
+        (unsigned long long)s.size_skips, (unsigned long long)s.dead_textures, (unsigned long long)s.no_p);
+    s = {};
+}
+
+// the game side's calls (src/vr_camera.cpp), from the draw walk
+void vr_cache_walk_impl(const float view[12]) {
+    std::lock_guard lk(vrc::lock);
+    vrc::Walk w;
+    w.gen = ++vrc::gen;
+    std::memcpy(w.view, view, sizeof w.view);
+    vrc::walks.push_back(std::move(w));
+    if (vrc::walks.size() > 2) vrc::walks.pop_front();
+}
+void vr_cache_span_impl(uint32_t lo, uint32_t hi, uint32_t actor, int mode) {
+    std::lock_guard lk(vrc::lock);
+    if (vrc::walks.empty()) return;
+    vrc::Walk &w = vrc::walks.back();
+    vrc::Span s{lo, hi, actor, mode == 1, mode == 2};
+    auto at = std::upper_bound(w.spans.begin(), w.spans.end(), lo, [](uint32_t x, const vrc::Span &a) { return x < a.lo; });
+    w.spans.insert(at, s);
+    w.lo = std::min(w.lo, lo), w.hi = std::max(w.hi, hi);
+}
+void vr_cache_insert_impl(uint32_t at, uint32_t actor) {
+    std::lock_guard lk(vrc::lock);
+    if (vrc::walks.empty()) return;
+    vrc::Walk &w = vrc::walks.back();
+    auto it = std::upper_bound(w.ins.begin(), w.ins.end(), at, [](uint32_t x, const vrc::Insert &a) { return x < a.at; });
+    w.ins.insert(it, vrc::Insert{at, actor});
+    w.lo = std::min(w.lo, at), w.hi = std::max(w.hi, at);
+}
+int vr_cache_state_impl(uint32_t actor) {
+    std::lock_guard lk(vrc::lock);
+    auto it = vrc::entries.find(actor);
+    return it == vrc::entries.end() ? 0 : it->second.state;
+}
+void vr_cache_drop_impl(uint32_t actor, bool woke) {
+    std::lock_guard lk(vrc::lock);
+    auto it = vrc::entries.find(actor);
+    if (it == vrc::entries.end()) return;
+    if (woke && it->second.state == 2) vrc::woken[actor].e = std::move(it->second);
+    else vrc::graveyard.push_back(std::move(it->second));
+    vrc::entries.erase(it);
 }
