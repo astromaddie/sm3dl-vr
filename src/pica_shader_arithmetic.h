@@ -49,8 +49,34 @@ inline __m128 shader_operand(const Vec4 &v, uint32_t selector, bool negate, bool
     return negate ? _mm_xor_ps(result, _mm_set1_ps(-0.0f)) : result;
 }
 
+// LLVM treats fadd and fmul as commutative. That only changes which NaN comes
+// out when both operands are NaN, but the AArch64 JIT has to produce the same
+// one, so on AArch64 the operand order is fixed with asm. The dot product keeps
+// the order clang picked before it was pinned: (p2 + (p0 + p1)), then w + that.
+#if SM3DL_SIMD_X86
+inline __m128 shader_mul_ps(__m128 a, __m128 b) { return _mm_mul_ps(a, b); }
+inline __m128 shader_add_ps(__m128 a, __m128 b) { return _mm_add_ps(a, b); }
+inline float shader_add_ss(float a, float b) { return a + b; }
+#else
+inline __m128 shader_mul_ps(__m128 a, __m128 b) {
+    __m128 r;
+    __asm__("fmul %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+inline __m128 shader_add_ps(__m128 a, __m128 b) {
+    __m128 r;
+    __asm__("fadd %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+inline float shader_add_ss(float a, float b) {
+    float r;
+    __asm__("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b));
+    return r;
+}
+#endif
+
 inline __m128 shader_multiply(__m128 a, __m128 b) {
-    const __m128 product = _mm_mul_ps(a, b);
+    const __m128 product = shader_mul_ps(a, b);
     // PICA multiplies 0 by infinity to 0 and preserves a NaN operand.
     const __m128 invalid = _mm_and_ps(_mm_cmpord_ps(a, b), _mm_cmpunord_ps(product, product));
     return _mm_andnot_ps(invalid, product);
@@ -167,15 +193,20 @@ void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const 
         const __m128 b = operand(1, 13);
         switch (op) {
         case 0x00:
-            r = _mm_add_ps(a, b);
+            r = shader_add_ps(a, b);
             break;
         case 0x01:
         case 0x02:
         case 0x03:
         case 0x18: {
             const __m128 product = shader_multiply(a, b);
+#if SM3DL_SIMD_X86
             float sum = shader_lane<0>(product) + shader_lane<1>(product) + shader_lane<2>(product);
             if (op != 0x01) sum += shader_lane<3>(op == 0x02 ? product : b);
+#else
+            float sum = shader_add_ss(shader_lane<2>(product), shader_add_ss(shader_lane<0>(product), shader_lane<1>(product)));
+            if (op != 0x01) sum = shader_add_ss(shader_lane<3>(op == 0x02 ? product : b), sum);
+#endif
             r = _mm_set1_ps(sum);
             break;
         }
@@ -211,7 +242,7 @@ void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const 
                 if (!warned.test_and_set(std::memory_order_relaxed)) LOG("pica: unknown shader opcode %#x at %#x", op, pc);
                 return;
             }
-            r = _mm_add_ps(shader_multiply(a, b), operand(2, 22));
+            r = shader_add_ps(shader_multiply(a, b), operand(2, 22));
             break;
         }
         break;

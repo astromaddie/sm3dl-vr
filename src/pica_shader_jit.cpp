@@ -1,8 +1,10 @@
 #include "pica_shader_jit.h"
 
-#if !defined(__x86_64__) && !defined(_M_X64)
-// The JIT emits x86-64 with xbyak. Elsewhere (the Steam Frame's AArch64)
-// every vertex goes through the interpreter in shader.cpp.
+#if defined(__aarch64__)
+// The Steam Frame's AArch64 JIT is in pica_shader_jit_arm64.cpp.
+#elif !defined(__x86_64__) && !defined(_M_X64)
+// The JIT emits x86-64 with xbyak. Elsewhere every vertex goes through the
+// interpreter in shader.cpp.
 namespace pica {
 CompiledVertex find_compiled_shader(const ShaderSetup &, uint32_t, uint64_t) { return nullptr; }
 } // namespace pica

@@ -31,6 +31,10 @@ const RecompEntry *functions() { return recomp_functions; }
 size_t function_count() { return recomp_function_count; }
 }
 
+namespace pica {
+int verify_shader_jit(unsigned programs, uint64_t seed);
+}
+
 namespace hle {
 int verify_apt_wrap();
 }
@@ -254,6 +258,11 @@ int run_game(int argc, Char **argv) {
     if (argc == 2 && option == "--verify-textures") return verify_texture_updates();
     if (argc == 2 && option == "--verify-display-colors") return verify_display_colors();
     if (argc == 2 && option == "--verify-apt-wrap") return hle::verify_apt_wrap();
+    if (argc >= 2 && argc <= 4 && option == "--verify-shader-jit") {
+        const unsigned programs = argc > 2 ? unsigned(std::strtoul(utf8_path(argv[2]).c_str(), nullptr, 10)) : 4000;
+        const uint64_t seed = argc > 3 ? std::strtoull(utf8_path(argv[3]).c_str(), nullptr, 10) : 1;
+        return pica::verify_shader_jit(programs, seed);
+    }
     const bool verify = argc == 3 && option == "--verify-startup";
     if (!verify && (argc > 2 || option.starts_with("--"))) {
         std::puts("SuperMario3DLandRecompiled [path to a decrypted European ROM (.3ds, .cci, .cxi)]");
