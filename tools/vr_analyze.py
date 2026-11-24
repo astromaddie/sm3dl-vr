@@ -419,6 +419,7 @@ def eye_poses(pos, at):
         "above45": (orbit(0, 45), at),
         "shift": (pos + shift, at + shift),
         "table": (orbit(30, 45, 3.0), at),
+        "top": (orbit(0, 89, 14.0), at),
     }, elev
 
 

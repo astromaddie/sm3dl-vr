@@ -75,7 +75,9 @@ if(SM3DL_VR)
     # The capture camera, the RNG check and the clipping probe (src/vr_camera.cpp) take over the
     # 60 fps patch's camera_entry, the xorshift RNG and the actor clipping judge's two range tests
     # (0x330134 is 0x33013c with the judge's far distance; the recompiler inlined it).
-    foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c" "recomp_0033.c:f_00330134,f_0033013c")
+    # The frozen-draw rule takes the draw disconnect and reconnect requests (0x250f94, 0x250f7c).
+    foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c" "recomp_0033.c:f_00330134,f_0033013c"
+            "recomp_0025.c:f_00250f94,f_00250f7c")
         string(REPLACE ":" ";" wrap "${wrap}")
         list(GET wrap 0 file)
         list(GET wrap 1 function)
