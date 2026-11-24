@@ -86,6 +86,7 @@ for _ in 1 2 3; do                        # enter 1-1
     grep -q "active camera 16fa1ba0" "$WORK/game.log" && break
     tap right 120
 done
+grep -q "active camera 16fa1ba0" "$WORK/game.log" || { echo "never got into 1-1" >&2; exit 1; }
 
 if [ "$MODE" = logic ]; then
     for _ in $(seq 1 600); do [ -f "$WORK/script.txt.done" ] && break; sleep 0.5; done

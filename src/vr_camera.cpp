@@ -31,6 +31,12 @@
 //   camera every 300 ticks. "off" also answers "in range"
 //   to every call, so nothing is clipped. That changes game logic (clipped actors don't move); it's
 //   for measuring what clipping hides, never for play.
+// SM3DL_VR_FROZEN=0
+//   Turns off the frozen-draw rule, which is on by default in VR builds. When the clipping judge
+//   clips an actor, startClipped (0x2795c0) asks for the actor to leave both the scene (movement
+//   and animation, 0x252b04) and the draw (0x250f94). The rule drops only the draw request, so a
+//   clipped actor stays on the table in its last pose and doesn't move, and drops endClipped's
+//   matching draw reconnect (0x250f7c from 0x2797f4) for the same actor. Logic is untouched.
 #include "frontend/frontend.h"
 #include "log.h"
 #include "memory.h"
@@ -55,6 +61,8 @@ void f_0036de88(Ctx *ctx); // LookAt: rebuilds the 3x4 view at cam+4 from pos, a
 void f_00265b90(Ctx *ctx); // stereo camera setup from the central camera
 void f_0033013c_orig(Ctx *ctx);
 void f_00330134_orig(Ctx *ctx);
+void f_00250f94_orig(Ctx *ctx); // ask for an actor's draw to be disconnected
+void f_00250f7c_orig(Ctx *ctx); // ask for it to be connected again
 }
 
 namespace hle {
@@ -91,6 +99,14 @@ struct Clip {
     uint32_t judge = 0;
     uint32_t in_logic = 0, out_logic = 0, in_render = 0, out_render = 0;
 } clip;
+
+// the frozen-draw rule: actors whose draw disconnect was dropped, so their endClipped reconnect
+// must be dropped too
+struct Frozen {
+    bool on = true;
+    std::vector<uint32_t> kept;
+    uint32_t dropped = 0, reconnects_dropped = 0, other = 0;
+} frozen;
 
 struct State {
     std::FILE *csv = nullptr;
@@ -142,6 +158,8 @@ void init() {
         clip.mode = std::strcmp(e, "off") == 0 ? 2 : 1;
         LOG("vr: clipping probe %s", clip.mode == 2 ? "off (nothing clipped; logic changes)" : "log");
     }
+    if (const char *e = std::getenv("SM3DL_VR_FROZEN")) frozen.on = std::strcmp(e, "0") != 0;
+    LOG("vr: clipped actors %s", frozen.on ? "stay drawn, frozen" : "are hidden (the game's rule)");
     if (const char *e = std::getenv("SM3DL_VR_STATE")) {
         state.csv = std::fopen(e, "wb");
         if (state.csv)
@@ -321,6 +339,14 @@ void clip_tick() {
     clip.in_logic = clip.out_logic = clip.in_render = clip.out_render = 0;
 }
 
+void frozen_tick() {
+    uint32_t tick = rd(TICKS) + 1;
+    if (frozen.on && tick % 300 == 0)
+        LOG("vr: frozen draw tick %u: %zu clipped actors kept drawn; so far %u draw disconnects and %u reconnects dropped, "
+            "%u other draw requests for kept actors",
+            tick, frozen.kept.size(), frozen.dropped, frozen.reconnects_dropped, frozen.other);
+}
+
 void script_tick() {
     if (script.path.empty()) return;
     uint32_t tick = rd(TICKS) + 1;
@@ -387,6 +413,7 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
             script_tick();
             log_tick();
             clip_tick();
+            frozen_tick();
         }
         uint32_t cam = rd(ACTIVE);
         if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));
@@ -423,6 +450,37 @@ static void clip_probe(Ctx *ctx, void (*orig)(Ctx *)) {
 }
 extern "C" void f_0033013c(Ctx *RECOMP_RESTRICT ctx) { clip_probe(ctx, f_0033013c_orig); }
 extern "C" void f_00330134(Ctx *RECOMP_RESTRICT ctx) { clip_probe(ctx, f_00330134_orig); }
+
+// The draw requests: r0 is the actor. startClipped's disconnect returns to 0x27968c and
+// endClipped's reconnect to 0x2798c0 (the same addresses in every inlined copy).
+static bool frozen_forget(uint32_t actor) {
+    auto it = std::find(frozen.kept.begin(), frozen.kept.end(), actor);
+    if (it == frozen.kept.end()) return false;
+    frozen.kept.erase(it);
+    return true;
+}
+extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
+    init();
+    uint32_t actor = ctx->r[0];
+    if (frozen.on && ctx->r[14] == 0x0027968cu) {
+        if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) frozen.kept.push_back(actor);
+        frozen.dropped++;
+        return;
+    }
+    if (frozen_forget(actor)) frozen.other++;
+    f_00250f94_orig(ctx);
+}
+extern "C" void f_00250f7c(Ctx *RECOMP_RESTRICT ctx) {
+    init();
+    uint32_t actor = ctx->r[0];
+    bool kept = frozen_forget(actor);
+    if (kept && ctx->r[14] == 0x002798c0u) {
+        frozen.reconnects_dropped++;
+        return;
+    }
+    if (kept) frozen.other++;
+    f_00250f7c_orig(ctx);
+}
 
 namespace sm3dl_vr {
 // the real camera's pos/at/up while the capture camera is in place (for the capture record)
