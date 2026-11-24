@@ -68,13 +68,15 @@ def pica_stats(source):
         cmd_stats_since = now();
         LOG("cmd: per second cpu %.0f ms, fork %.1f ms (%.0f jobs), join %.1f ms, assemble %.1f ms, textures %.1f ms, "
             "flushes %.0f (lut %.0f, read %.0f, other %.0f) %.1f ms (%.1f in setup): upload %.1f, record %.1f, "
-            "submit %.1f, fence %.1f ms (%.0f waits); %.0f table swaps; %.2f M vertices serial, %.2f M parallel",
+            "submit %.1f, fence %.1f ms (%.0f waits); %.0f table swaps; %.0f table uploads; %.2f M vertices serial, "
+            "%.2f M parallel",
             cpu_ns.exchange(0) / ms, fork_ns.exchange(0) / ms, forks.exchange(0) / s, join_ns.exchange(0) / ms,
             assemble_ns.exchange(0) / ms, texture_ns.exchange(0) / ms,
             (flushes_lut.load() + flushes_read.load() + flushes_other.load()) / s, flushes_lut.exchange(0) / s,
             flushes_read.exchange(0) / s, flushes_other.exchange(0) / s, flush_ns.exchange(0) / ms,
             setup_flush_ns.exchange(0) / ms, upload_ns.exchange(0) / ms, record_ns.exchange(0) / ms,
             submit_ns.exchange(0) / ms, fence_ns.exchange(0) / ms, fence_waits.exchange(0) / s, lut_swaps.exchange(0) / s,
+            lut_uploads.exchange(0) / s,
             serial_vertices.exchange(0) / s / 1e6, parallel_vertices.exchange(0) / s / 1e6);
     }
     // SM3DL_FPS: name what a slow list''')
@@ -325,3 +327,256 @@ private:
             state[lane].store(IDLE, std::memory_order_release);
         }
     }''' + source[end:]
+
+
+def pica_lut_dirty(source):
+    """Which lighting tables the game wrote since gpu.cpp last looked (gpu_lut_cache)."""
+    source = once(source, 'uint32_t lighting_lut_version = 0;\n',
+                  'uint32_t lighting_lut_version = 0;\nuint32_t lighting_lut_dirty = ~0u;\n')
+    return once(source, '            if (table < 24) lighting_lut[table][at & 0xFF] = value, lighting_lut_version++;\n',
+                '            if (table < 24)\n'
+                '                lighting_lut[table][at & 0xFF] = value, lighting_lut_version++, lighting_lut_dirty |= 1u << table;\n')
+
+
+def internal_lut_dirty(source):
+    return once(source, 'extern uint32_t lighting_lut_version; // bumped by every LUT write\n',
+                'extern uint32_t lighting_lut_version; // bumped by every LUT write\n'
+                'extern uint32_t lighting_lut_dirty;   // a bit per lighting table written since gpu.cpp looked\n')
+
+
+def gpu_lut_cache(source):
+    """Lighting and fog table textures cached by content. The game rewrites the same handful of
+    tables for nearly every material, about 7,000 times a second in 1-1, and each rewrite took a
+    texture of its own and a 51 KB upload. Now each table's content gets an id (hashed, then
+    compared in full), the 24 lighting ids plus the fog id pick a texture, and a texture is only
+    uploaded the first time its content shows up. A cached texture only gets new content when it's
+    evicted, and only one no draw in the batch being built reads is evicted (the GPU runs batches
+    in order, and SDL orders the copy after earlier batches' reads)."""
+    source = once(source, '#include "sm3dl_cmd_stats.h"\n', '#include "sm3dl_cmd_stats.h"\n#include <array>\n')
+    start = source.index('// tables earlier draws in the batch still need, waiting for its copy pass')
+    end = source.index('uint32_t lut_version_done = ~0u, fog_done[128];')
+    source = source[:start] + '''// table versions waiting for the next copy pass (cached textures new to the GPU)
+struct LutVersion {
+    SDL_GPUTexture *tex;
+    std::vector<float> pixels;
+};
+std::vector<LutVersion> lut_versions;
+''' + source[end:]
+    start = source.index('void update_luts(bool lighting, bool fog) {')
+    end = source.index('float f16(uint32_t v) {')
+    source = source[:start] + '''// one id per distinct table content (a lighting table's 256 words or the fog table's 128)
+struct LutTable {
+    uint64_t hash;
+    std::vector<uint32_t> words;
+};
+std::vector<LutTable> lut_tables;
+std::unordered_multimap<uint64_t, uint32_t> lut_table_index;
+using LutKey = std::array<uint32_t, 25>; // the 24 lighting tables' ids, then the fog table's
+struct LutKeyHash {
+    size_t operator()(const LutKey &k) const {
+        return size_t(hash_bytes(reinterpret_cast<const uint8_t *>(k.data()), sizeof k));
+    }
+};
+struct LutEntry {
+    SDL_GPUTexture *tex;
+    uint64_t used; // the last batch (lut_batch) that reads it
+};
+std::unordered_map<LutKey, LutEntry, LutKeyHash> lut_cache;
+std::vector<SDL_GPUTexture *> lut_spare;
+LutKey lut_ids{}; // the tables as they are now
+LutKey lut_key{}; // what lut_tex holds
+LutEntry *lut_current = nullptr;
+uint64_t lut_batch = 1;
+bool lut_ids_ready = false;
+constexpr size_t LUT_TEXTURES = 384, LUT_TABLES = 8192;
+
+uint32_t lut_table_id(const uint32_t *words, size_t n) {
+    const uint64_t h = hash_bytes(reinterpret_cast<const uint8_t *>(words), n * 4) ^ n;
+    for (auto [it, end] = lut_table_index.equal_range(h); it != end; ++it) {
+        const auto &t = lut_tables[it->second];
+        if (t.words.size() == n && std::memcmp(t.words.data(), words, n * 4) == 0) return it->second;
+    }
+    lut_tables.push_back({h, std::vector<uint32_t>(words, words + n)});
+    lut_table_index.emplace(h, uint32_t(lut_tables.size() - 1));
+    return uint32_t(lut_tables.size() - 1);
+}
+
+// only between batches: no draw waiting to go out reads a cached texture then
+void lut_forget_all() {
+    for (auto &[key, e] : lut_cache) lut_spare.push_back(e.tex);
+    lut_cache.clear(), lut_tables.clear(), lut_table_index.clear();
+    lut_current = nullptr;
+    lut_key.fill(~0u);
+    lut_ids_ready = false;
+}
+
+// the copy pass that would have filled these textures never ran (its batch is dropped too)
+void lut_drop_pending() {
+    for (const auto &v : lut_versions)
+        for (auto it = lut_cache.begin(); it != lut_cache.end(); ++it)
+            if (it->second.tex == v.tex) {
+                if (&it->second == lut_current) lut_current = nullptr, lut_key.fill(~0u);
+                lut_spare.push_back(v.tex);
+                lut_cache.erase(it);
+                break;
+            }
+    lut_versions.clear();
+}
+
+void update_luts(bool lighting, bool fog) {
+    static bool started = false;
+    if (!started) { // lut_tex starts out taken to hold an all-zero fog table, as before
+        static const uint32_t zeros[128] = {};
+        started = true;
+        lut_key.fill(~0u);
+        lut_key[24] = lut_table_id(zeros, 128);
+    }
+    if (!lut_ids_ready) {
+        lut_ids_ready = true;
+        lighting_lut_dirty = ~0u;
+        std::memcpy(fog_done, fog_lut, sizeof fog_done);
+        lut_ids[24] = lut_table_id(fog_lut, 128);
+    }
+    if (lighting_lut_dirty) {
+        for (int t = 0; t < 24; t++)
+            if ((lighting_lut_dirty >> t) & 1) lut_ids[size_t(t)] = lut_table_id(lighting_lut[t], 256);
+        lighting_lut_dirty = 0;
+    }
+    if (std::memcmp(fog_done, fog_lut, sizeof fog_done) != 0) {
+        std::memcpy(fog_done, fog_lut, sizeof fog_done);
+        lut_ids[24] = lut_table_id(fog_lut, 128);
+    }
+    const bool lights_changed = lighting && std::memcmp(lut_ids.data(), lut_key.data(), 24 * sizeof(uint32_t)) != 0;
+    const bool fog_changed = fog && lut_ids[24] != lut_key[24];
+    if (!lights_changed && !fog_changed) return;
+    sm3dl_stats::lut_swaps.fetch_add(1, std::memory_order_relaxed);
+    if (lut_tables.size() > LUT_TABLES) { // a lot of distinct tables: start over
+        if (!batch.empty()) sm3dl_stats::flush_reason = 1, flush();
+        lut_forget_all();
+        update_luts(lighting, fog);
+        return;
+    }
+    auto it = lut_cache.find(lut_ids);
+    if (it == lut_cache.end()) {
+        SDL_GPUTexture *tex = nullptr;
+        if (!lut_spare.empty()) {
+            tex = lut_spare.back();
+            lut_spare.pop_back();
+        } else if (lut_cache.size() < LUT_TEXTURES) {
+            tex = make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        }
+        if (!tex) { // full: take the least recently used one that no draw in this batch reads
+            auto oldest = lut_cache.end();
+            for (auto e = lut_cache.begin(); e != lut_cache.end(); ++e)
+                if (e->second.used < lut_batch && &e->second != lut_current &&
+                    (oldest == lut_cache.end() || e->second.used < oldest->second.used))
+                    oldest = e;
+            if (oldest == lut_cache.end()) { // all of them are: send the batch first
+                sm3dl_stats::flush_reason = 1, flush();
+                for (auto e = lut_cache.begin(); e != lut_cache.end(); ++e)
+                    if (&e->second != lut_current && (oldest == lut_cache.end() || e->second.used < oldest->second.used))
+                        oldest = e;
+            }
+            tex = oldest->second.tex;
+            lut_cache.erase(oldest);
+        }
+        std::vector<float> pixels(256 * 25 * 2);
+        for (int t = 0; t < 24; t++)
+            for (int i = 0; i < 256; i++) {
+                uint32_t e = lighting_lut[t][i];
+                float diff = float((e >> 12) & 0x7FF) / 2047.0f;
+                pixels[(t * 256 + i) * 2] = float(e & 0xFFF) / 4095.0f;
+                pixels[(t * 256 + i) * 2 + 1] = (e >> 23) & 1 ? -diff : diff;
+            }
+        for (int i = 0; i < 128; i++) {
+            uint32_t e = fog_lut[i];
+            pixels[(24 * 256 + i) * 2] = float((e >> 13) & 0x7FF) / 2047.0f;
+            pixels[(24 * 256 + i) * 2 + 1] = float(int32_t(e << 19) >> 19) / 2047.0f;
+        }
+        lut_versions.push_back({tex, std::move(pixels)});
+        sm3dl_stats::lut_uploads.fetch_add(1, std::memory_order_relaxed);
+        it = lut_cache.emplace(lut_ids, LutEntry{tex, lut_batch}).first;
+    }
+    it->second.used = lut_batch;
+    lut_current = &it->second;
+    lut_key = lut_ids;
+    lut_tex = it->second.tex;
+}
+
+''' + source[end:]
+    # the pending versions are what the copy pass uploads now; lut_upload stays false
+    source = once(source, '        texture_uploads.clear(), surface_loads.clear(), lut_versions.clear();\n        return;',
+                  '        texture_uploads.clear(), surface_loads.clear(), lut_drop_pending();\n        return;')
+    source = once(source, '    if (batch.empty() && texture_uploads.empty() && surface_loads.empty() && depth_clears.empty() && !lut_upload)\n',
+                  '    if (batch.empty() && texture_uploads.empty() && surface_loads.empty() && depth_clears.empty() && !lut_upload &&\n'
+                  '        lut_versions.empty())\n')
+    # a new batch starts: its first draws read the table texture that's current now
+    return once(source, '    lut_free.insert(lut_free.end(), lut_busy.begin(), lut_busy.end());\n    lut_busy.clear();\n',
+                '    ++lut_batch;\n    if (lut_current) lut_current->used = lut_batch;\n')
+
+
+def gpu_vertex_buffer(source):
+    """One vertex buffer kept across batches instead of one created and released per batch. Each
+    upload cycles it (SDL hands out a backing buffer no earlier batch still reads, and reuses those
+    once the GPU is done with them), so the GPU sees the same data as before."""
+    source = once(source, 'SDL_GPUTransferBuffer *batch_upload = nullptr;\n',
+                  'SDL_GPUTransferBuffer *batch_upload = nullptr;\n'
+                  'SDL_GPUBuffer *batch_vertices = nullptr;\nuint32_t vertex_capacity = 0;\n')
+    source = once(source, '''        SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, uint32_t(vbytes), 0};
+        *vbuf = SDL_CreateGPUBuffer(dev, &bi);
+        if (!*vbuf) out_of_gpu_memory(), *vbuf = SDL_CreateGPUBuffer(dev, &bi);
+        if (*vbuf) { // otherwise this batch isn't drawn
+            SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at)};
+            SDL_GPUBufferRegion dst{*vbuf, 0, uint32_t(vbytes)};
+            SDL_UploadToGPUBuffer(copy, &src, &dst, false);
+        }''', '''        if (vbytes > vertex_capacity) {
+            SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, batch_capacity(vbytes), 0};
+            SDL_GPUBuffer *larger = SDL_CreateGPUBuffer(dev, &bi);
+            if (!larger) out_of_gpu_memory(), larger = SDL_CreateGPUBuffer(dev, &bi);
+            if (larger) {
+                if (batch_vertices) SDL_ReleaseGPUBuffer(dev, batch_vertices);
+                batch_vertices = larger, vertex_capacity = bi.size;
+            }
+        }
+        if (vbytes <= vertex_capacity) { // otherwise this batch isn't drawn
+            *vbuf = batch_vertices;
+            SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at)};
+            SDL_GPUBufferRegion dst{*vbuf, 0, uint32_t(vbytes)};
+            SDL_UploadToGPUBuffer(copy, &src, &dst, true);
+        }''')
+    return once(source, '    if (vbuf) SDL_ReleaseGPUBuffer(dev, vbuf);\n    batch.clear();\n', '    batch.clear();\n')
+
+
+
+def gpu_opaque_variant(source, shader_path):
+    """Draws with the alpha test off use a copy of the fragment shader without its discard
+    (src/sm3dl_pica_variants.inc, tools/pica_variants.py). With a discard anywhere in the shader,
+    Adreno runs the depth test after shading, so hidden fragments got the whole shader too. The
+    discard never runs with the alpha test off, so the result is the same. In 1-1 that took GPU time
+    from about 995 to about 850 ms a second."""
+    import hashlib
+    from pathlib import Path
+    inc = Path(__file__).resolve().parent.parent / 'src' / 'sm3dl_pica_variants.inc'
+    recorded = inc.read_text(encoding='utf-8').splitlines()[1].split()[-1]
+    actual = hashlib.sha256(Path(shader_path).read_bytes()).hexdigest()
+    if recorded != actual:
+        raise ValueError(f'{inc} was built from another pica.frag; run tools/pica_variants.py again')
+    source = once(source, '#include "sm3dl_lcd.inc"\n', '#include "sm3dl_lcd.inc"\n#include "sm3dl_pica_variants.inc"\n')
+    source = once(source, 'stencil_zfail, stencil_zpass, stencil_read, stencil_write, has_depth, wdepth, pad[2];',
+                  'stencil_zfail, stencil_zpass, stencil_read, stencil_write, has_depth, wdepth, opaque, pad[1];')
+    source = once(source, 'SDL_GPUShader *vs_pica, *fs_pica, *fs_pica_wdepth, *vs_full, *fs_blit;',
+                  'SDL_GPUShader *fs_pica_opaque = nullptr, *fs_pica_opaque_wdepth = nullptr; // no alpha test\n'
+                  'SDL_GPUShader *vs_pica, *fs_pica, *fs_pica_wdepth, *vs_full, *fs_blit;')
+    source = once(source, '    info.vertex_shader = vs_pica, info.fragment_shader = k.wdepth ? fs_pica_wdepth : fs_pica;\n',
+                  '    info.vertex_shader = vs_pica, info.fragment_shader = k.wdepth ? fs_pica_wdepth : fs_pica;\n'
+                  '    if (k.opaque && fs_pica_opaque && fs_pica_opaque_wdepth)\n'
+                  '        info.fragment_shader = k.wdepth ? fs_pica_opaque_wdepth : fs_pica_opaque;\n')
+    source = once(source, '    if (!vs_pica || !fs_pica || !fs_pica_wdepth || !vs_full || !fs_blit) return false;\n',
+                  '    if (!vs_pica || !fs_pica || !fs_pica_wdepth || !vs_full || !fs_blit) return false;\n'
+                  '    fs_pica_opaque = make_shader(SM3DL_pica_opaque_frag, sizeof SM3DL_pica_opaque_frag,\n'
+                  '                                 SDL_GPU_SHADERSTAGE_FRAGMENT, 4, 1);\n'
+                  '    fs_pica_opaque_wdepth = make_shader(SM3DL_pica_opaque_wdepth_frag, sizeof SM3DL_pica_opaque_wdepth_frag,\n'
+                  '                                        SDL_GPU_SHADERSTAGE_FRAGMENT, 4, 1);\n')
+    return once(source, '    k.wdepth = k.has_depth && wbuffer; // the shader writes the depth (see pica.frag)\n',
+                '    k.wdepth = k.has_depth && wbuffer; // the shader writes the depth (see pica.frag)\n'
+                '    k.opaque = (u.misc[2] & 8) == 0; // no alpha test: the shader without its discard\n')
