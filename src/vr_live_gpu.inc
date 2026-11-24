@@ -708,6 +708,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         if (!((kind_mask >> d.kind) & 1)) continue;
         if (dbg_draw >= 0 && int(i) != dbg_draw) continue;
         if (dbg_translucent && !(d.key.blend && !d.key.depth_write)) continue;
+        if ((dbg_draw == -2 && !d.vbuf) || (dbg_draw == -3 && d.vbuf)) continue; // only cached, only live
         SDL_GPUGraphicsPipeline *p = hud ? hud_pipes[i] : eye_pipes[i];
         if (!p) {
             stats.waiting++;

@@ -1162,7 +1162,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
                 bool translucent, overlay;
             };
             std::vector<Part> parts = {{"overlay", -1, -1, false, true}, {"sky", 1 << 1, -1, false, false},
-                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false}};
+                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false},
+                                       {"cached", 1, -2, false, false}, {"live", 1, -3, false, false}};
             for (int i : pica::gpu::vr_live_translucent())
                 if (parts.size() < 24) parts.push_back({"draw" + std::to_string(i), 1, i, false, false});
             for (auto &pt : parts) {
