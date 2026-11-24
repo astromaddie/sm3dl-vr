@@ -28,10 +28,13 @@ VSOut vs_main(uint id : SV_VertexID) {
 [[vk::combinedImageSampler]] SamplerState image_sampler : register(s0, space2);
 
 cbuffer Frag : register(b0, space3) {
-    float4 opts; // x: the least alpha (a dark backing under a HUD), y: 1 = colour is already premultiplied
+    float4 opts; // x: the least alpha (a dark backing under a HUD), y: 1 = colour is already premultiplied,
+                 // z: 1 = a flat colour (tint) instead of the texture
+    float4 tint;
 };
 
 float4 ps_main(VSOut i) : SV_Target0 {
+    if (opts.z > 0.5) return tint;
     float4 c = image.Sample(image_sampler, i.uv);
     float a = max(c.a, opts.x);
     float3 rgb = opts.y > 0.5 ? c.rgb : c.rgb * c.a;

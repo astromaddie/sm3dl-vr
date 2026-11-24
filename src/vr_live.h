@@ -11,7 +11,7 @@ namespace pica::gpu {
 struct VrLiveInfo {
     bool valid = false;           // a frame was there to draw
     uint64_t serial = 0, published = 0, top_frames = 0;
-    int world = 0, sky = 0, hud = 0, cached = 0; // its draws by kind (cached: frozen actors)
+    int world = 0, sky = 0, hud = 0, cached = 0, overlay = 0; // its draws by kind (cached: frozen actors)
     bool have_camera = false;
     float pau[9] = {};            // the game camera's position, target and up for that frame
     float clear[4] = {};          // the top screen's clear colour
@@ -25,6 +25,8 @@ struct VrPanel {
     float uv[4] = {0, 0, 1, 1};
     float min_alpha = 1;   // at least this opaque (a dark backing behind a HUD)
     bool premultiplied = true;
+    bool solid = false;    // a flat colour instead of a texture (the table's base)
+    float color[4] = {};
 };
 
 // any thread: start (or stop) keeping each top-screen frame for the eyes
@@ -37,8 +39,13 @@ void vr_live_lock(bool lock);
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
 // one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and
 // camera-centred directions to eye clip
+// edges (20 doubles, or null): the table's four side planes and its floor as world-space rows,
+// inside >= 0. overlay_only draws just the left-out overlay draws (diagnostic dumps).
 void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
-                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels);
+                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels,
+                 const double *edges = nullptr, bool overlay_only = false);
+// diagnostics: logs each draw of the newest frame
+void vr_live_describe();
 void vr_live_end();
 // the newest top or lower screen image, upright; null before the first
 SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h);

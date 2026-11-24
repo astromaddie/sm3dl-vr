@@ -7,15 +7,18 @@
 //   small pinned SDL patch (tools/sdl_xr.py), so the game, its window and the eyes share one device
 //   and one queue. The swapchain images are wrapped as SDL textures. SDL's submit lock is held
 //   around the OpenXR calls that may use the queue (begin and end frame, acquire and release).
-// - Pacing: xrWaitFrame. With eye_rate = 60 at a 120 Hz display, fresh eyes are drawn on every
-//   other display frame, for the time halfway through the two frames they're shown, and the frame
-//   between resubmits the same layer (the same images and poses) for the compositor to reproject.
-//   The eyes are submitted before the images are released, and released before xrEndFrame.
+// - Pacing: xrWaitFrame. The title runs at 90 Hz (its per-app SteamVR rate, set before launch) and
+//   draws both eyes every display frame. eye_rate = 60 at a 120 Hz display still draws fresh eyes
+//   every other frame and resubmits the layer between, for comparison. The eyes are submitted
+//   before the images are released, and released before xrEndFrame.
 // - Standby (SYNCHRONIZED without shouldRender) and focus loss: no eyes, no input, the game waits
 //   at the top of its next dispatch (vr_camera.cpp), and the loop keeps polling.
-// - The table: in the play space (LOCAL, recentred on a View hold), at table_distance in front of
-//   and table_height below the head, table_scale metres per 1000 game units, centred on the game
-//   camera's target and turned so the game camera looks away from you (both smoothed).
+// - The table: in the play space (LOCAL, recentred on a View hold), a table_size square whose top
+//   is table_height below the head and whose centre is table_distance in front of it. The level sits
+//   on it at table_scale metres per 1000 game units, centred on the game camera's target and turned
+//   so the game camera looks away from you (both smoothed). Geometry past the table's sides, or more
+//   than table_depth below its top, is cut by clip planes in the replay vertex stage, and a plain
+//   base fills the cut. The sky stays at infinity around the head.
 //
 // Settings: <data dir>/vr.ini (key=value; only the keys you change are written), each overridable
 // with SM3DL_VR_<KEY>. Diagnostics (one-shot diag.env only): SM3DL_VR_FORCE_RENDER=1 draws in
@@ -73,12 +76,15 @@ constexpr double kPi = 3.14159265358979323846;
 
 // ---- settings (settings-standard.md key names where they apply) ----
 struct Settings {
-    float table_distance = 0.7f; // metres in front of the recentred head
-    float table_height = -0.45f; // metres from the head (below it)
-    float table_scale = 0.45f;   // metres per 1000 game units (Mario is about 100 units tall)
+    float table_distance = 0.6f; // metres from the recentred head to the table's centre
+    float table_height = -0.5f;  // metres from the head to the table top (below it)
+    float table_scale = 0.25f;   // metres per 1000 game units (Mario is about 100 units tall)
+    float table_size = 0.7f;     // metres, the square table's side; the level is cut at its edges
+    float table_depth = 0.15f;   // metres below the top that the level still shows (pits, lower ground)
+    int table_edge = 1;          // 1: cut the level at the table and draw its base; 0: no cut
     float table_yaw = 0;         // degrees, on top of the game camera's heading
-    int eye_size = 1120;         // pixels, square, clamped to the runtime's limit (next launch)
-    int eye_rate = 60;           // 60: fresh eyes every other frame at 120 Hz; 0: every frame
+    int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
+    int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
     int snap_angle = 30;
     int hud_panel = 1;           // 1: the top screen as a small monitor at the table's far edge;
                                  // 2: only the HUD's 2D draws (not working yet); 0: none
@@ -88,14 +94,17 @@ std::filesystem::path cfg_path;
 std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
-const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_yaw", "eye_size", "eye_rate",
-                      "snap_angle", "hud_panel"};
+const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_edge",
+                      "table_yaw", "eye_size", "eye_rate", "snap_angle", "hud_panel"};
 
 void set_key(const std::string &k, const std::string &v) {
     float f = std::strtof(v.c_str(), nullptr);
     if (k == "table_distance") cfg.table_distance = std::clamp(f, 0.2f, 3.0f);
     else if (k == "table_height") cfg.table_height = std::clamp(f, -1.5f, 0.5f);
     else if (k == "table_scale") cfg.table_scale = std::clamp(f, 0.02f, 10.0f);
+    else if (k == "table_size") cfg.table_size = std::clamp(f, 0.2f, 3.0f);
+    else if (k == "table_depth") cfg.table_depth = std::clamp(f, 0.0f, 2.0f);
+    else if (k == "table_edge") cfg.table_edge = int(f) ? 1 : 0;
     else if (k == "table_yaw") cfg.table_yaw = std::fmod(f, 360.0f);
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
@@ -107,6 +116,9 @@ std::string get_key(const std::string &k) {
     if (k == "table_distance") std::snprintf(b, sizeof b, "%.3f", cfg.table_distance);
     else if (k == "table_height") std::snprintf(b, sizeof b, "%.3f", cfg.table_height);
     else if (k == "table_scale") std::snprintf(b, sizeof b, "%.4f", cfg.table_scale);
+    else if (k == "table_size") std::snprintf(b, sizeof b, "%.3f", cfg.table_size);
+    else if (k == "table_depth") std::snprintf(b, sizeof b, "%.3f", cfg.table_depth);
+    else if (k == "table_edge") std::snprintf(b, sizeof b, "%d", cfg.table_edge);
     else if (k == "table_yaw") std::snprintf(b, sizeof b, "%.1f", cfg.table_yaw);
     else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
@@ -275,7 +287,7 @@ struct Pad {
 
 struct DiagView {
     double at;
-    float yaw, x, y, z;
+    float yaw, pitch, x, y, z;
     std::string name;
     bool done = false;
 };
@@ -334,7 +346,8 @@ struct Host {
     uint64_t frame_index = 0;
     // diagnostics
     std::vector<DiagView> diag;
-    float diag_yaw = 0, diag_pos[3] = {0, 0, 0};
+    float diag_yaw = 0, diag_pitch = 0, diag_pos[3] = {0, 0, 0};
+    bool described = false;
     std::string dump_dir;
     double started = 0, course_since = -1; // the first table view (the diagnostic schedule starts there)
     // [vr-perf]
@@ -838,9 +851,11 @@ void poll_events() {
 // the synthetic seated head for unattended runs (standby only; never when someone could see it)
 void synthetic_views(XrView views[2]) {
     for (int e = 0; e < 2; e++) {
-        const double yaw = xr.diag_yaw * kPi / 180;
+        const double yaw = xr.diag_yaw * kPi / 180, pitch = xr.diag_pitch * kPi / 180;
         const double ex = e ? 0.0345 : -0.0345;
-        views[e].pose.orientation = {0, float(std::sin(yaw / 2)), 0, float(std::cos(yaw / 2))};
+        // yaw about y, then pitch about the turned x axis: q = q_yaw * q_pitch
+        const double cy = std::cos(yaw / 2), sy = std::sin(yaw / 2), cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+        views[e].pose.orientation = {float(cy * sp), float(sy * cp), float(-sy * sp), float(cy * cp)};
         views[e].pose.position = {float(xr.diag_pos[0] + ex * std::cos(yaw)), xr.diag_pos[1],
                                   float(xr.diag_pos[2] - ex * std::sin(yaw))};
         views[e].fov = e == 0 ? XrFovf{-1.028f, 0.885f, 0.864f, -1.048f} : XrFovf{-0.885f, 1.028f, 0.864f, -1.048f};
@@ -936,6 +951,26 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
+    float t_dist, t_height, t_size, t_depth;
+    int t_edge;
+    {
+        std::lock_guard lk(cfg_lock);
+        t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
+        t_edge = cfg.table_edge;
+    }
+    // the table's sides and floor as play-space planes (inside >= 0), then in world space
+    double edges[20] = {};
+    {
+        const double half = t_size / 2, cz = -t_dist, fy = t_height - t_depth;
+        const double rows[5][4] = {{1, 0, 0, half}, {-1, 0, 0, half}, {0, 0, 1, half - cz}, {0, 0, -1, half + cz},
+                                   {0, 1, 0, -fy}};
+        for (int r = 0; r < 5; r++)
+            for (int c = 0; c < 4; c++) {
+                double v = 0;
+                for (int k = 0; k < 4; k++) v += rows[r][k] * table.m[k * 4 + c];
+                edges[r * 4 + c] = v;
+            }
+    }
     uint32_t idx[2] = {};
     for (int e = 0; e < 2; e++) {
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -944,30 +979,43 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         wi.timeout = XR_INFINITE_DURATION;
         xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
     }
-    SDL_GPUTransferBuffer *dumps[2] = {};
+    SDL_GPUTransferBuffer *dumps[3] = {};
     int lw = 0, lh = 0, bw = 0, bh = 0;
     SDL_GPUTexture *top = pica::gpu::vr_live_lcd(true, &lw, &lh);
     SDL_GPUTexture *bottom = xr.course ? nullptr : pica::gpu::vr_live_lcd(false, &bw, &bh);
+    bool overlay_pass = false;
     auto draw_eye = [&](const XrView &view, SDL_GPUTexture *target, int e) {
         const M4 p = projection(view.fov, NEAR_M, FAR_M);
         const M4 v = view_of(view.pose);
         const M4 pv = mul(p, v);
         M4 world = mul(pv, table);
         M4 sky = mul(p, mul(rotation_only(v), mul(rot, scale(SKY_M / 83300.0, SKY_M / 83300.0, SKY_M / 83300.0))));
-        pica::gpu::VrPanel panels[2];
+        pica::gpu::VrPanel panels[8];
         int np = 0;
+        if (xr.course && t_edge) {
+            // the table's base: a plain slab whose top is the level's floor cut, a rim wider than the cut
+            const double side = t_size + 0.03, fy = t_height - t_depth, slab = 0.05, cz = -t_dist;
+            auto solid = [&](const M4 &model, float shade) {
+                to_float(mul(pv, model), panels[np].mvp);
+                panels[np].solid = true;
+                const float base[3] = {0.20f, 0.14f, 0.10f};
+                for (int c = 0; c < 3; c++) panels[np].color[c] = base[c] * shade;
+                panels[np].color[3] = 1;
+                np++;
+            };
+            solid(mul(translate(0, fy, cz), mul(rot_x(-kPi / 2), scale(side, side, 1))), 1.0f);
+            for (int k = 0; k < 4; k++) {
+                const double a = k * kPi / 2;
+                M4 at = mul(translate(0, fy - slab / 2, cz), mul(rot_y(a), translate(0, 0, side / 2)));
+                solid(mul(at, scale(side, slab, 1)), k == 0 ? 0.75f : 0.55f);
+            }
+        }
         SDL_GPUTexture *hud = cfg.hud_panel == 2 ? info.hud_tex : cfg.hud_panel == 1 ? top : nullptr;
         const uint32_t hud_w = cfg.hud_panel == 2 ? info.hud_w : uint32_t(lw), hud_h = cfg.hud_panel == 2 ? info.hud_h : uint32_t(lh);
         if (xr.course && hud && hud_w) {
             // a small panel standing at the table's far edge, turned to face you, tilted back a little
-            float dist, height;
-            {
-                std::lock_guard lk(cfg_lock);
-                dist = cfg.table_distance, height = cfg.table_height;
-            }
             const double pw = 0.42, ph = pw * hud_h / hud_w;
-            M4 place = mul(rot_y(xr.user_yaw), translate(0, 0, -0.4));
-            double cx = place.m[3], cz = place.m[11] - dist, cy = height + 0.05 + ph / 2;
+            double cx = 0, cz = -t_dist - t_size / 2 - 0.08, cy = t_height + 0.05 + ph / 2;
             double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
             M4 model = mul(translate(cx, cy, cz), mul(rot_y(-face), mul(rot_x(-0.17), scale(pw, ph, 1))));
             to_float(mul(pv, model), panels[np].mvp);
@@ -989,7 +1037,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         }
         static const float flat_clear[4] = {0.05f, 0.05f, 0.06f, 1};
         pica::gpu::vr_live_eye(cmd, target, xr.eyes[e].depth, xr.w, xr.h, xr.course ? world.m : nullptr, sky.m,
-                               xr.course ? info.clear : flat_clear, panels, np);
+                               xr.course ? info.clear : flat_clear, panels, np,
+                               xr.course && t_edge ? edges : nullptr, overlay_pass);
     };
     for (int e = 0; e < 2; e++) {
         draw_eye(views[e], xr.eyes[e].images[idx[e]], e);
@@ -1018,6 +1067,22 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             SDL_DownloadFromGPUTexture(cp, &src, &dst);
             SDL_EndGPUCopyPass(cp);
         }
+        if (!xr.described && info.overlay) {
+            // the draws left off the table, alone, from the left eye (what the overlay rule took)
+            static SDL_GPUTexture *ov = nullptr;
+            if (!ov) ov = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
+            overlay_pass = true;
+            draw_eye(dv[0], ov, 0);
+            overlay_pass = false;
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr.w * xr.h * 4, 0};
+            dumps[2] = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureRegion src{};
+            src.texture = ov, src.w = xr.w, src.h = xr.h, src.d = 1;
+            SDL_GPUTextureTransferInfo dst{dumps[2], 0, xr.w, xr.h};
+            SDL_DownloadFromGPUTexture(cp, &src, &dst);
+            SDL_EndGPUCopyPass(cp);
+        }
     }
     const double t1 = now_s();
     // everything that writes the images is on the queue before they go back
@@ -1039,11 +1104,17 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             save_png(dumps[e], xr.dump_dir + "/" + dump + "_eye" + std::to_string(e) + ".png");
             SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[e]);
         }
+        if (dumps[2]) {
+            save_png(dumps[2], xr.dump_dir + "/" + dump + "_overlay.png");
+            SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[2]);
+        }
         LOG("[vr-dump] %s: course %d, frame %llu, %d world (%d cached), %d sky, %d hud draws, anchor %.0f %.0f %.0f "
-            "heading %.1f deg, head yaw %.1f at %.3f %.3f %.3f",
+            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay draws left out",
             dump, int(xr.course), (unsigned long long)info.serial, info.world, info.cached, info.sky, info.hud,
-            xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pos[0]),
-            double(xr.diag_pos[1]), double(xr.diag_pos[2]));
+            xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
+            double(xr.diag_pos[0]),
+            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay);
+        if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
     }
     return true;
 }
@@ -1137,7 +1208,8 @@ void loop() {
         if (render)
             for (auto &d : xr.diag)
                 if (!d.done && xr.course_since > 0 && t - xr.course_since >= d.at) {
-                    xr.diag_yaw = d.yaw, xr.diag_pos[0] = d.x, xr.diag_pos[1] = d.y, xr.diag_pos[2] = d.z;
+                    xr.diag_yaw = d.yaw, xr.diag_pitch = d.pitch, xr.diag_pos[0] = d.x, xr.diag_pos[1] = d.y,
+                    xr.diag_pos[2] = d.z;
                     if (t - xr.course_since >= d.at + 0.5 && !xr.dump_dir.empty()) d.done = true, dump = d.name.c_str();
                     break;
                 }
@@ -1213,7 +1285,9 @@ void xr_start(SDL_GPUDevice *device) {
         while (std::getline(ss, item, ';')) {
             DiagView d{};
             char name[64] = {};
-            if (std::sscanf(item.c_str(), "%lf:%f:%f:%f:%f:%63s", &d.at, &d.yaw, &d.x, &d.y, &d.z, name) == 6)
+            // <seconds>:<yaw>:<pitch>:<x>:<y>:<z>:<name>, or without the pitch (level)
+            if (std::sscanf(item.c_str(), "%lf:%f:%f:%f:%f:%f:%63s", &d.at, &d.yaw, &d.pitch, &d.x, &d.y, &d.z, name) == 7 ||
+                (d.pitch = 0, std::sscanf(item.c_str(), "%lf:%f:%f:%f:%f:%63s", &d.at, &d.yaw, &d.x, &d.y, &d.z, name) == 6))
                 d.name = name, xr.diag.push_back(d);
         }
     }

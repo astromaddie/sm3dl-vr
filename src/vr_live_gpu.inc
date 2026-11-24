@@ -60,7 +60,9 @@ void lut_give(SDL_GPUTexture *t) {
     lut_free.push_back(t);
 }
 
-enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3 };
+// OVERLAY: a perspective draw over the finished scene with no depth test (the course's 3D HUD
+// counters, screen fades). Kept in the frame for the dumps, never drawn on the table.
+enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3, OVERLAY = 4 };
 
 struct LiveDraw {
     PipelineKey key{};
@@ -81,6 +83,8 @@ struct LiveDraw {
     double w[16] = {};              // clip -> world (WORLD), clip -> camera-centred world (SKY), unused (HUD)
     int batch_index = -1;           // while its batch hasn't gone out
     bool fog = false;
+    uint8_t src = 0;                // where its camera came from: 1 its walk, 2 the jump's, 3 the last walk
+    float feat[5] = {};             // its first vertices: w min and max, NDC x, y, z centroid (diagnostics)
 };
 
 struct Frame {
@@ -91,7 +95,7 @@ struct Frame {
     bool have_camera = false;
     float clear[4] = {0, 0, 0, 1};
     uint32_t tw = 0, th = 0;
-    int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0;
+    int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0, overlay = 0;
     // the headset thread's: the uploaded vertices and the HUD picture
     SDL_GPUBuffer *vbuf = nullptr;
     uint32_t vbuf_bytes = 0;
@@ -197,6 +201,11 @@ void give_verts(std::vector<GpuVertex> &v) {
 std::string live_file;
 bool live_now = true;
 uint64_t live_checked = 0;
+// SM3DL_VR_OVERLAY=0: keep the no-depth-test perspective draws on the table (to compare)
+int overlay_rule = [] {
+    const char *e = std::getenv("SM3DL_VR_OVERLAY");
+    return e ? std::atoi(e) : 1;
+}();
 
 } // namespace vrl
 
@@ -217,8 +226,9 @@ void vrl_note_key(const PipelineKey &k) {
         std::lock_guard lk(vrc::lock);
         vrc::Walk *walk = nullptr;
         const vrc::Span *span = nullptr;
-        if (!vrc::find(vr_cmd_word, walk, span)) walk = vrc::walk_of(vrc::jump_gen);
-        if (!walk && !vrc::walks.empty()) walk = &vrc::walks.back();
+        d.src = 1;
+        if (!vrc::find(vr_cmd_word, walk, span)) walk = vrc::walk_of(vrc::jump_gen), d.src = 2;
+        if (!walk && !vrc::walks.empty()) walk = &vrc::walks.back(), d.src = 3;
         if (walk) {
             double pv[16], v[16] = {}, pd[16];
             for (int i = 0; i < 16; i++) pd[i] = p[i];
@@ -264,6 +274,20 @@ void vrl_end_draw(bool pushed) {
     for (uint32_t i = 0; i < std::min<uint32_t>(d.count, 6) && flat; i++)
         flat = std::fabs(f.verts[d.first + i].pos[3] - 1.0f) < 1e-4f;
     if (flat) d.kind = vrl::HUD;
+    {
+        float wmin = 1e30f, wmax = -1e30f, cx = 0, cy = 0, cz = 0;
+        const uint32_t n = std::min<uint32_t>(d.count, 64);
+        for (uint32_t i = 0; i < n; i++) {
+            const float *q = f.verts[d.first + i].pos;
+            wmin = std::min(wmin, q[3]), wmax = std::max(wmax, q[3]);
+            if (q[3] != 0) cx += q[0] / q[3], cy += q[1] / q[3], cz += q[2] / q[3];
+        }
+        d.feat[0] = wmin, d.feat[1] = wmax, d.feat[2] = cx / n, d.feat[3] = cy / n, d.feat[4] = cz / n;
+    }
+    // drawn over the finished scene without a depth test: the course's 3D HUD (its counters
+    // carry a perspective P but aren't world geometry) and screen fades, not part of the table
+    if (d.kind == vrl::WORLD && vrl::overlay_rule && !(d.key.has_depth && d.key.depth_test && d.key.depth_func != 1))
+        d.kind = vrl::OVERLAY;
     if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
         // the sky: a sphere around the camera, far out, every vertex at about the same distance
         const float *cam = vrl::walk_pau;
@@ -422,6 +446,7 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
         if (d.kind == vrl::WORLD) f->world++;
         else if (d.kind == vrl::SKY) f->sky++;
         else if (d.kind == vrl::HUD) f->hud++;
+        else if (d.kind == vrl::OVERLAY) f->overlay++;
     }
     f->tw = src->tw, f->th = src->th;
     std::memcpy(f->pau, vrl::walk_pau, sizeof f->pau);
@@ -587,7 +612,7 @@ void init_headset() {
 }
 
 void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &f, int kind_mask, const double *world,
-               const double *sky, uint32_t w, uint32_t h) {
+               const double *sky, uint32_t w, uint32_t h, const double *edges = nullptr) {
     SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
     SDL_Rect sc{0, 0, int(w), int(h)};
     SDL_SetGPUViewport(pass, &vp);
@@ -623,8 +648,19 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
             float depth[4];
             float eye[16];
             float opts[4];
+            float box[16];
+            float floor_plane[4];
         } u{};
         std::memcpy(u.depth, d.depth_map, sizeof u.depth);
+        if (edges && d.kind != SKY && d.kind != HUD) {
+            // the table's sides and floor (world-space rows) back to the captured clip space
+            double r[16], fl[16] = {}, fo[16];
+            mat4_mul(edges, d.w, r);
+            for (int k = 0; k < 4; k++) fl[k] = edges[16 + k];
+            mat4_mul(fl, d.w, fo);
+            for (int k = 0; k < 16; k++) u.box[k] = float(r[k]);
+            for (int k = 0; k < 4; k++) u.floor_plane[k] = float(fo[k]);
+        }
         double e[16];
         if (d.kind == HUD) {
             // the rotated top target to an upright picture: quarter turns in clip space
@@ -704,10 +740,17 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
                 SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, f.vbuf_bytes, 0};
                 f.vbuf = SDL_CreateGPUBuffer(dev, &bi);
             }
-            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes, 0};
-            SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(dev, &tbi);
+            // one upload buffer, kept and cycled (a fresh 9 MB one each frame cost an allocation)
+            static SDL_GPUTransferBuffer *tb = nullptr;
+            static uint32_t tb_bytes = 0;
+            if (!tb || tb_bytes < bytes) {
+                if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
+                tb_bytes = bytes + bytes / 4;
+                SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, tb_bytes, 0};
+                tb = SDL_CreateGPUTransferBuffer(dev, &tbi);
+            }
             if (f.vbuf && tb) {
-                std::memcpy(SDL_MapGPUTransferBuffer(dev, tb, false), f.verts.data(), bytes);
+                std::memcpy(SDL_MapGPUTransferBuffer(dev, tb, true), f.verts.data(), bytes);
                 SDL_UnmapGPUTransferBuffer(dev, tb);
                 SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
                 SDL_GPUTransferBufferLocation from{tb, 0};
@@ -716,7 +759,6 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
                 SDL_EndGPUCopyPass(copy);
                 vrl::stats.upload_bytes += bytes;
             }
-            if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
             vrl::give_verts(f.verts);
         }
     }
@@ -748,7 +790,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     }
     info.valid = true;
     info.serial = f.serial;
-    info.world = f.world, info.sky = f.sky, info.hud = f.hud, info.cached = f.cached;
+    info.world = f.world, info.sky = f.sky, info.hud = f.hud, info.cached = f.cached, info.overlay = f.overlay;
     info.have_camera = f.have_camera;
     std::memcpy(info.pau, f.pau, sizeof info.pau);
     std::memcpy(info.clear, f.clear, sizeof info.clear);
@@ -759,7 +801,8 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
 
 // one eye: the table (world and sky through E) when `world` is set, then the panels
 void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
-                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels) {
+                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels,
+                 const double *edges, bool overlay_only) {
     SDL_GPUColorTargetInfo ct{};
     ct.texture = color, ct.clear_color = {clear[0], clear[1], clear[2], 1};
     ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
@@ -771,24 +814,26 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
     dt.cycle = true;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
     if (world && vrl::eye_frame)
-        vrl::draw_list(pass, cmd, *vrl::eye_frame, (1 << vrl::WORLD) | (1 << vrl::SKY), world, sky, w, h);
+        vrl::draw_list(pass, cmd, *vrl::eye_frame,
+                       overlay_only ? 1 << vrl::OVERLAY : (1 << vrl::WORLD) | (1 << vrl::SKY), world, sky, w, h, edges);
     if (vrl::panel_pipe && npanels) {
         SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
         SDL_SetGPUViewport(pass, &vp);
         SDL_BindGPUGraphicsPipeline(pass, vrl::panel_pipe);
         for (int i = 0; i < npanels; i++) {
             const VrPanel &p = panels[i];
-            if (!p.tex) continue;
+            if (!p.tex && !p.solid) continue;
             struct {
                 float mvp[16];
                 float uv[4];
             } vu;
             std::memcpy(vu.mvp, p.mvp, sizeof vu.mvp);
             std::memcpy(vu.uv, p.uv, sizeof vu.uv);
-            float fu[4] = {p.min_alpha, p.premultiplied ? 1.0f : 0.0f, 0, 0};
+            float fu[8] = {p.min_alpha, p.premultiplied ? 1.0f : 0.0f, p.solid ? 1.0f : 0.0f, 0,
+                           p.color[0], p.color[1], p.color[2], p.color[3]};
             SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
             SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
-            SDL_GPUTextureSamplerBinding b{p.tex, linear_clamp};
+            SDL_GPUTextureSamplerBinding b{p.tex ? p.tex : dummy_tex, linear_clamp};
             SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
             SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
         }
@@ -797,6 +842,25 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
 }
 
 void vr_live_end() { vrl::eye_frame.reset(); }
+
+// diagnostics: one line per draw of the newest frame
+void vr_live_describe() {
+    std::shared_ptr<vrl::Frame> f;
+    {
+        std::lock_guard lk(vrl::frame_lock);
+        f = vrl::latest;
+    }
+    if (!f) return;
+    static const char *names[] = {"world", "sky", "hud", "other", "overlay"};
+    for (size_t i = 0; i < f->draws.size(); i++) {
+        const vrl::LiveDraw &d = f->draws[i];
+        LOG("[vr-draw] %zu %s n=%u cached=%d src=%d depth=%d test=%d func=%d write=%d blend=%d mask=%x w=%.3g..%.3g "
+            "ndc=%.2f %.2f %.3f",
+            i, names[d.kind], d.count, int(d.vbuf != nullptr), int(d.src), int(d.key.has_depth), int(d.key.depth_test),
+            int(d.key.depth_func), int(d.key.depth_write), int(d.key.blend), unsigned(d.key.color_mask), double(d.feat[0]),
+            double(d.feat[1]), double(d.feat[2]), double(d.feat[3]), double(d.feat[4]));
+    }
+}
 
 // the latest top and lower screen images, upright (menus and anything that isn't a course)
 SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h) {

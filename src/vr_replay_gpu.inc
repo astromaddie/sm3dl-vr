@@ -470,6 +470,8 @@ void replay(const Job &job) {
                 float depth[4];
                 float eye[16];
                 float opts[4];
+                float box[16]; // no table edges here: zero rows cut nothing
+                float floor_plane[4];
             } u{};
             std::memcpy(u.depth, d.rec.depth_map, sizeof u.depth);
             auto mt = job.mats.find(m->second.second);

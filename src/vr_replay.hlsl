@@ -2,7 +2,9 @@
 // moves a captured clip-space vertex to another eye:
 //   E = P_eye * V_eye * T_table * V_cap^-1 * P_cap^-1
 // The PICA depth rules stay as in pica.vert: clip distances for z in [-w, 0], then the
-// game's depth scale and offset.
+// game's depth scale and offset. The table's edges are five more clip distances: `box` and
+// `floor_plane` are the table's side planes and floor, already composed with the draw's way back
+// to world space, so each is one dot product with the captured vertex (zero rows: nothing cut).
 
 struct VSIn {
     [[vk::location(0)]] float4 pos : TEXCOORD0;
@@ -15,7 +17,8 @@ struct VSIn {
 
 struct VSOut {
     float4 position : SV_Position;
-    float2 clip : SV_ClipDistance0;
+    float3 clip : SV_ClipDistance0;
+    float4 box : SV_ClipDistance1;
     [[vk::location(0)]] float4 color : TEXCOORD0;
     [[vk::location(1)]] float4 tc01 : TEXCOORD1;
     [[vk::location(2)]] float4 tc2w : TEXCOORD2;
@@ -28,6 +31,8 @@ struct VSOut {
     float4 depth;     // x: scale, y: offset
     row_major float4x4 eye; // E, then the viewport refit the runtime applies
     float4 opts;      // x: 1 = fog from the source depth (headset eyes; see wdepth below)
+    row_major float4x4 box; // the table's four sides, inside >= 0
+    float4 floor_plane;     // the table's floor, inside >= 0
 };
 
 VSOut main(VSIn v) {
@@ -35,7 +40,8 @@ VSOut main(VSIn v) {
     VSOut o;
     float z = p.z * depth.x + depth.y * p.w;
     o.position = float4(p.xy, z, p.w);
-    o.clip = float2(-p.z, p.z + p.w);
+    o.clip = float3(-p.z, p.z + p.w, dot(floor_plane, v.pos));
+    o.box = mul(box, v.pos);
     o.color = v.color;
     o.tc01 = v.tc01;
     o.tc2w = v.tc2w;
