@@ -58,6 +58,25 @@ file(GLOB TRANSLATED_CODE CONFIGURE_DEPENDS "${GENERATED}/*.c")
 if(NOT TRANSLATED_CODE OR NOT EXISTS "${GENERATED}/alon_eur_payload.inc")
     message(FATAL_ERROR "Prepare the game with build.cmd on Windows or build.sh on Linux")
 endif()
+if(SM3DL_VR)
+    # The capture camera, the RNG check and the clipping probe (src/vr_camera.cpp) take over the
+    # 60 fps patch's camera_entry, the xorshift RNG and the actor clipping judge's two range tests
+    # (0x330134 is 0x33013c with the judge's far distance; the recompiler inlined it).
+    foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c" "recomp_0033.c:f_00330134,f_0033013c")
+        string(REPLACE ":" ";" wrap "${wrap}")
+        list(GET wrap 0 file)
+        list(GET wrap 1 function)
+        string(REPLACE "," ";" function "${function}")
+        set(wrapped "${CMAKE_CURRENT_BINARY_DIR}/vr_wrapped/${file}")
+        add_custom_command(OUTPUT "${wrapped}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/vr_wrap.py"
+                    "${GENERATED}/${file}" "${wrapped}" ${function}
+            DEPENDS tools/vr_wrap.py "${GENERATED}/${file}"
+            VERBATIM)
+        list(REMOVE_ITEM TRANSLATED_CODE "${GENERATED}/${file}")
+        list(APPEND TRANSLATED_CODE "${wrapped}")
+    endforeach()
+endif()
 add_library(game_code OBJECT ${TRANSLATED_CODE})
 target_include_directories(game_code PRIVATE "${RUNTIME}/include" "${GENERATED}")
 target_compile_definitions(game_code PRIVATE RECOMP_TRACE_CALLS)
@@ -153,7 +172,7 @@ if(SM3DL_VR)
                 --symbol sm3dl_vr_replay --profile vs_6_0
         DEPENDS tools/compile_lcd.py src/vr_replay.hlsl "${DXC}"
         VERBATIM)
-    target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}")
+    target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}" src/vr_camera.cpp)
     set_source_files_properties("${RUNTIME}/src/video/gpu/gpu.cpp" PROPERTIES OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay_gpu.inc")
 endif()

@@ -11,7 +11,8 @@ def vr_gpu(source):
     edits = [
         ('#include "gpu.h"\n',
          '#include "gpu.h"\n#include <array>\n#include <bit>\n#include <filesystem>\n#include <fstream>\n'
-         '#include <map>\n#include <sstream>\n#include <thread>\n'),
+         '#include <map>\n#include <sstream>\n#include <thread>\n\n'
+         'namespace sm3dl_vr {  // src/vr_camera.cpp\nbool real_camera(float out[9], float cap[9]);\nfloat capture_fov();\nfloat game_cot();\n}\n'),
         ('#include "sm3dl_interpolate.inc"\n', '#include "sm3dl_interpolate.inc"\n#include "sm3dl_vr_replay.inc"\n'),
         ('void begin_list() {', '#include "vr_replay_gpu.inc"\n\nvoid begin_list() {'),
         ('    d.pipeline = pipeline(k);', '    d.pipeline = pipeline(k);\n    vr_note_key(k);'),
@@ -75,8 +76,46 @@ def vr_kernel(source):
     return replace_once(source, anchor, anchor + SLIDER.lstrip('\n'))
 
 
+HID_DECLS = '''
+namespace sm3dl_vr { // src/vr_camera.cpp
+bool hid_scripted();
+frontend::Input hid_script_input();
+}
+'''
+
+HID_PUMP = '''
+void vr_hid_pump() {
+    std::lock_guard lk(kernel::k().lock);
+    if (vr_instance && vr_instance->shared->mapped) {
+        vr_instance->pad_update(kernel::ticks(), current_input());
+        vr_instance->pad0->signal();
+    }
+}
+'''
+
+
+def vr_hid(source):
+    # SM3DL_VR_SCRIPT (src/vr_camera.cpp): while a tick-keyed input script runs, the timer stops
+    # writing the pad ring and vr_hid_pump writes one pad sample just before each logic tick.
+    source = replace_once(source, '#include <cstring>\n', '#include <cstring>\n' + HID_DECLS)
+    source = replace_once(source, '    frontend::Input in = frontend::input();\n    constexpr int THRESHOLD',
+                          '    frontend::Input in = sm3dl_vr::hid_scripted() ? sm3dl_vr::hid_script_input()'
+                          ' : frontend::input();\n    constexpr int THRESHOLD')
+    start = source.index('        // pad: header')
+    end = source.index('        // touch: header')
+    pad = source[start:end]
+    source = (source[:start] + '        uint64_t last;\n        if (!sm3dl_vr::hid_scripted()) pad_update(now, in);\n\n'
+              + source[end:])
+    method = '    void pad_update(uint64_t now, const frontend::Input &in) {\n' + pad + '    }\n\n'
+    source = replace_once(source, '    // one update of every ring', method + '    // one update of every ring')
+    source = replace_once(source, '        shared->name = "HID";\n', '        shared->name = "HID";\n        vr_instance = this;\n')
+    source = replace_once(source, 'struct Hid : Service {', 'struct Hid;\nHid *vr_instance = nullptr;\n\nstruct Hid : Service {')
+    return replace_once(source, '} // namespace\n\nvoid register_hid()', '} // namespace\n' + HID_PUMP + '\nvoid register_hid()')
+
+
 def apply(src, edit):
     edit(src / 'video/gpu/gpu.cpp', vr_gpu)
     edit(src / 'video/gpu/gpu.h', vr_gpu_header)
     edit(src / 'video/pica.cpp', vr_pica)
     edit(src / 'kernel/kernel.cpp', vr_kernel)
+    edit(src / 'hle/hid.cpp', vr_hid)
