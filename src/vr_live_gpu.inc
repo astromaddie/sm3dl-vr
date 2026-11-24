@@ -62,7 +62,9 @@ void lut_give(SDL_GPUTexture *t) {
 
 // OVERLAY: a perspective draw over the finished scene with no depth test (the course's 3D HUD
 // counters, screen fades). Kept in the frame for the dumps, never drawn on the table.
-enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3, OVERLAY = 4 };
+// BACKDROP: everything more than 30,000 units from the camera (the sky dome, the backdrop hills,
+// distant birds). Left out of the eyes, which get a fill of the game's sky colour instead.
+enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3, OVERLAY = 4, BACKDROP = 5 };
 
 struct LiveDraw {
     PipelineKey key{};
@@ -85,6 +87,7 @@ struct LiveDraw {
     bool fog = false;
     uint8_t src = 0;                // where its camera came from: 1 its walk, 2 the jump's, 3 the last walk
     float feat[5] = {};             // its first vertices: w min and max, NDC x, y, z centroid (diagnostics)
+    float place[6] = {};            // world, from the camera: centroid x y z, mean, least and most distance
 };
 
 struct Frame {
@@ -95,7 +98,7 @@ struct Frame {
     bool have_camera = false;
     float clear[4] = {0, 0, 0, 1};
     uint32_t tw = 0, th = 0;
-    int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0, overlay = 0;
+    int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0, overlay = 0, backdrop = 0;
     // the headset thread's: the uploaded vertices and the HUD picture
     SDL_GPUBuffer *vbuf = nullptr;
     uint32_t vbuf_bytes = 0;
@@ -289,20 +292,29 @@ void vrl_end_draw(bool pushed) {
     if (d.kind == vrl::WORLD && vrl::overlay_rule && !(d.key.has_depth && d.key.depth_test && d.key.depth_func != 1))
         d.kind = vrl::OVERLAY;
     if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
-        // the sky: a sphere around the camera, far out, every vertex at about the same distance
+        // where it is from the camera, over up to 256 of its vertices
         const float *cam = vrl::walk_pau;
-        double dist[3];
-        const uint32_t at[3] = {d.first, d.first + d.count / 2, d.first + d.count - 1};
-        for (int i = 0; i < 3; i++) {
+        double sx = 0, sy = 0, sz = 0, sum = 0, lo = 1e30, hi = 0;
+        const uint32_t n = std::min<uint32_t>(d.count, 256), step = std::max<uint32_t>(1, d.count / n);
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < d.count && used < n; i += step, used++) {
             double q[4];
-            vrl::apply(d.w, f.verts[at[i]].pos, q);
-            double x = q[3] != 0 ? q[0] / q[3] - cam[0] : 0, y = q[3] != 0 ? q[1] / q[3] - cam[1] : 0,
-                   z = q[3] != 0 ? q[2] / q[3] - cam[2] : 0;
-            dist[i] = std::sqrt(x * x + y * y + z * z);
+            vrl::apply(d.w, f.verts[d.first + i].pos, q);
+            if (q[3] == 0) continue;
+            const double x = q[0] / q[3] - cam[0], y = q[1] / q[3] - cam[1], z = q[2] / q[3] - cam[2];
+            const double r = std::sqrt(x * x + y * y + z * z);
+            sx += x, sy += y, sz += z, sum += r, lo = std::min(lo, r), hi = std::max(hi, r);
         }
-        double lo = std::min({dist[0], dist[1], dist[2]}), hi = std::max({dist[0], dist[1], dist[2]});
-        if (lo > 40000 && hi < lo * 1.05) {
-            d.kind = vrl::SKY;
+        if (used) {
+            sx /= used, sy /= used, sz /= used, sum /= used;
+            const double c[6] = {sx, sy, sz, sum, lo, hi};
+            for (int k = 0; k < 6; k++) d.place[k] = float(c[k]);
+        }
+        // far out (the sky dome, the backdrop hills, distant birds): nowhere near the table, and
+        // drawn around the head they hang over it as giant shapes. Left out; the eyes' sky is the
+        // fill from the game's own sky colour.
+        if (used && lo > 30000) {
+            d.kind = vrl::BACKDROP;
             double t[16] = {1, 0, 0, -cam[0], 0, 1, 0, -cam[1], 0, 0, 1, -cam[2], 0, 0, 0, 1};
             vrl::mat4_mul(t, d.w, d.w);
         }
@@ -447,6 +459,7 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
         else if (d.kind == vrl::SKY) f->sky++;
         else if (d.kind == vrl::HUD) f->hud++;
         else if (d.kind == vrl::OVERLAY) f->overlay++;
+        else if (d.kind == vrl::BACKDROP) f->backdrop++;
     }
     f->tw = src->tw, f->th = src->th;
     std::memcpy(f->pau, vrl::walk_pau, sizeof f->pau);
@@ -468,7 +481,12 @@ void vrl_lcd(uint32_t out, bool land_top, bool land_bottom) {
 namespace vrl {
 
 SDL_GPUShader *vs_eye = nullptr, *vs_panel = nullptr, *fs_panel = nullptr;
-SDL_GPUGraphicsPipeline *panel_pipe = nullptr;
+SDL_GPUGraphicsPipeline *panel_pipe = nullptr, *fill_pipe = nullptr, *back_pipe = nullptr;
+SDL_GPUTexture *fill_tex = nullptr; // 1x1: the sky colour behind everything (the eyes' first draw)
+bool fill_ready = false;
+// diagnostics: draw only these kinds, or only this draw, or only blended draws without depth writes
+int dbg_mask = -1, dbg_draw = -1;
+bool dbg_translucent = false;
 int winding = 0;
 
 std::mutex pl_lock;
@@ -608,6 +626,17 @@ void init_headset() {
     info.target_info.depth_stencil_format = depth_format;
     panel_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
     if (!panel_pipe) LOG("vr: panel pipeline: %s", SDL_GetError());
+    // the sky fill behind everything: no depth test or write, no blend
+    info.depth_stencil_state.enable_depth_test = false;
+    info.depth_stencil_state.enable_depth_write = false;
+    color.blend_state.enable_blend = false;
+    back_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
+    // the fill's own update: premultiplied blend into the 1x1 target, no depth
+    color.blend_state.enable_blend = true;
+    info.target_info.has_depth_stencil_target = false;
+    fill_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
+    fill_tex = make_texture(1, 1, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    if (!back_pipe || !fill_pipe || !fill_tex) LOG("vr: sky fill: %s", SDL_GetError());
     std::thread(pl_worker).detach();
 }
 
@@ -622,6 +651,8 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
     for (size_t i = 0; i < f.draws.size(); i++) {
         const LiveDraw &d = f.draws[i];
         if (!((kind_mask >> d.kind) & 1)) continue;
+        if (dbg_draw >= 0 && int(i) != dbg_draw) continue;
+        if (dbg_translucent && !(d.key.blend && !d.key.depth_write)) continue;
         SDL_GPUGraphicsPipeline *p = eye_pipes[i];
         if (!p) {
             stats.waiting++;
@@ -650,16 +681,17 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
             float opts[4];
             float box[16];
             float floor_plane[4];
+            float ceiling_plane[4];
         } u{};
         std::memcpy(u.depth, d.depth_map, sizeof u.depth);
-        if (edges && d.kind != SKY && d.kind != HUD) {
-            // the table's sides and floor (world-space rows) back to the captured clip space
+        if (edges && (d.kind == WORLD || d.kind == OVERLAY)) {
+            // the table's sides, floor and ceiling (world-space rows) back to the captured clip space
             double r[16], fl[16] = {}, fo[16];
             mat4_mul(edges, d.w, r);
-            for (int k = 0; k < 4; k++) fl[k] = edges[16 + k];
+            for (int k = 0; k < 8; k++) fl[k] = edges[16 + k];
             mat4_mul(fl, d.w, fo);
             for (int k = 0; k < 16; k++) u.box[k] = float(r[k]);
-            for (int k = 0; k < 4; k++) u.floor_plane[k] = float(fo[k]);
+            for (int k = 0; k < 4; k++) u.floor_plane[k] = float(fo[k]), u.ceiling_plane[k] = float(fo[4 + k]);
         }
         double e[16];
         if (d.kind == HUD) {
@@ -671,7 +703,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
                 {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
             std::memcpy(e, R[hud_rot], sizeof e);
         } else {
-            mat4_mul(d.kind == SKY ? sky : world, d.w, e);
+            mat4_mul(d.kind == SKY || d.kind == BACKDROP ? sky : world, d.w, e);
         }
         for (int k = 0; k < 16; k++) u.eye[k] = float(e[k]);
         u.opts[0] = d.fog ? 1.0f : 0.0f;
@@ -791,6 +823,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     info.valid = true;
     info.serial = f.serial;
     info.world = f.world, info.sky = f.sky, info.hud = f.hud, info.cached = f.cached, info.overlay = f.overlay;
+    info.backdrop = f.backdrop;
     info.have_camera = f.have_camera;
     std::memcpy(info.pau, f.pau, sizeof info.pau);
     std::memcpy(info.clear, f.clear, sizeof info.clear);
@@ -813,9 +846,27 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
     dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     dt.cycle = true;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
-    if (world && vrl::eye_frame)
-        vrl::draw_list(pass, cmd, *vrl::eye_frame,
-                       overlay_only ? 1 << vrl::OVERLAY : (1 << vrl::WORLD) | (1 << vrl::SKY), world, sky, w, h, edges);
+    if (world && vrl::back_pipe && vrl::fill_ready) {
+        // the sky colour first, wherever the dome doesn't reach
+        SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
+        SDL_SetGPUViewport(pass, &vp);
+        SDL_BindGPUGraphicsPipeline(pass, vrl::back_pipe);
+        struct {
+            float mvp[16];
+            float uv[4];
+        } vu = {{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {0, 0, 1, 1}};
+        float fu[8] = {1, 1, 0, 0, 0, 0, 0, 0};
+        SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
+        SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
+        SDL_GPUTextureSamplerBinding b{vrl::fill_tex, linear_clamp};
+        SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+        SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+    }
+    if (world && vrl::eye_frame) {
+        int mask = overlay_only ? 1 << vrl::OVERLAY : (1 << vrl::WORLD) | (1 << vrl::SKY);
+        if (vrl::dbg_mask >= 0) mask = vrl::dbg_mask;
+        vrl::draw_list(pass, cmd, *vrl::eye_frame, mask, world, sky, w, h, edges);
+    }
     if (vrl::panel_pipe && npanels) {
         SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
         SDL_SetGPUViewport(pass, &vp);
@@ -843,6 +894,53 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
 
 void vr_live_end() { vrl::eye_frame.reset(); }
 
+// the sky fill: the average of the top screen's top row (what the game shows above its view),
+// eased in at `weight` (1 snaps)
+void vr_live_sky_fill(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *top, float weight) {
+    if (!vrl::fill_pipe || !vrl::fill_tex || !top) return;
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = vrl::fill_tex;
+    ct.load_op = vrl::fill_ready ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+    ct.clear_color = {0, 0, 0, 0};
+    ct.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+    SDL_GPUViewport vp{0, 0, 1, 1, 0, 1};
+    SDL_SetGPUViewport(pass, &vp);
+    SDL_BindGPUGraphicsPipeline(pass, vrl::fill_pipe);
+    struct {
+        float mvp[16];
+        float uv[4];
+    } vu = {{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {0, 0, 1, 1}};
+    // the row 3% down, across the middle 60% (clear of the corner counters)
+    float fu[8] = {0, 0, 2, vrl::fill_ready ? weight : 1.0f, 0.2f, 0.8f, 0.03f, 0};
+    SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
+    SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
+    SDL_GPUTextureSamplerBinding b{top, linear_clamp};
+    SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+    SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
+    vrl::fill_ready = true;
+}
+
+void vr_live_debug(int kind_mask, int draw, bool translucent) {
+    vrl::dbg_mask = kind_mask, vrl::dbg_draw = draw, vrl::dbg_translucent = translucent;
+}
+
+// diagnostics: indices of the blended world draws without depth writes in the newest frame
+std::vector<int> vr_live_translucent() {
+    std::vector<int> out;
+    std::shared_ptr<vrl::Frame> f;
+    {
+        std::lock_guard lk(vrl::frame_lock);
+        f = vrl::latest;
+    }
+    if (f)
+        for (size_t i = 0; i < f->draws.size(); i++)
+            if (f->draws[i].kind == vrl::WORLD && f->draws[i].key.blend && !f->draws[i].key.depth_write)
+                out.push_back(int(i));
+    return out;
+}
+
 // diagnostics: one line per draw of the newest frame
 void vr_live_describe() {
     std::shared_ptr<vrl::Frame> f;
@@ -851,14 +949,15 @@ void vr_live_describe() {
         f = vrl::latest;
     }
     if (!f) return;
-    static const char *names[] = {"world", "sky", "hud", "other", "overlay"};
+    static const char *names[] = {"world", "sky", "hud", "other", "overlay", "backdrop"};
     for (size_t i = 0; i < f->draws.size(); i++) {
         const vrl::LiveDraw &d = f->draws[i];
         LOG("[vr-draw] %zu %s n=%u cached=%d src=%d depth=%d test=%d func=%d write=%d blend=%d mask=%x w=%.3g..%.3g "
-            "ndc=%.2f %.2f %.3f",
+            "ndc=%.2f %.2f %.3f at %.0f %.0f %.0f dist %.0f (%.0f..%.0f)",
             i, names[d.kind], d.count, int(d.vbuf != nullptr), int(d.src), int(d.key.has_depth), int(d.key.depth_test),
             int(d.key.depth_func), int(d.key.depth_write), int(d.key.blend), unsigned(d.key.color_mask), double(d.feat[0]),
-            double(d.feat[1]), double(d.feat[2]), double(d.feat[3]), double(d.feat[4]));
+            double(d.feat[1]), double(d.feat[2]), double(d.feat[3]), double(d.feat[4]), double(d.place[0]),
+            double(d.place[1]), double(d.place[2]), double(d.place[3]), double(d.place[4]), double(d.place[5]));
     }
 }
 

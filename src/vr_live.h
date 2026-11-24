@@ -5,13 +5,14 @@
 #include <SDL3/SDL_gpu.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace pica::gpu {
 
 struct VrLiveInfo {
     bool valid = false;           // a frame was there to draw
     uint64_t serial = 0, published = 0, top_frames = 0;
-    int world = 0, sky = 0, hud = 0, cached = 0, overlay = 0; // its draws by kind (cached: frozen actors)
+    int world = 0, sky = 0, hud = 0, cached = 0, overlay = 0, backdrop = 0; // its draws by kind (cached: frozen actors)
     bool have_camera = false;
     float pau[9] = {};            // the game camera's position, target and up for that frame
     float clear[4] = {};          // the top screen's clear colour
@@ -39,13 +40,18 @@ void vr_live_lock(bool lock);
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
 // one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and
 // camera-centred directions to eye clip
-// edges (20 doubles, or null): the table's four side planes and its floor as world-space rows,
-// inside >= 0. overlay_only draws just the left-out overlay draws (diagnostic dumps).
+// edges (24 doubles, or null): the table's four side planes, its floor and its ceiling as
+// world-space rows, inside >= 0. Course eyes start with the sky fill (vr_live_sky_fill). overlay_only draws just the left-out overlay draws (diagnostic dumps).
 void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
                  const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels,
                  const double *edges = nullptr, bool overlay_only = false);
 // diagnostics: logs each draw of the newest frame
 void vr_live_describe();
+// once per eye frame in a course: ease the sky fill toward the top screen's top row
+void vr_live_sky_fill(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *top, float weight);
+// diagnostics: limit the next eyes to these kinds (-1 all), this draw (-1 all), or translucent draws
+void vr_live_debug(int kind_mask, int draw, bool translucent);
+std::vector<int> vr_live_translucent();
 void vr_live_end();
 // the newest top or lower screen image, upright; null before the first
 SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h);

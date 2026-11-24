@@ -81,6 +81,7 @@ struct Settings {
     float table_scale = 0.25f;   // metres per 1000 game units (Mario is about 100 units tall)
     float table_size = 0.7f;     // metres, the square table's side; the level is cut at its edges
     float table_depth = 0.15f;   // metres below the top that the level still shows (pits, lower ground)
+    float table_ceiling = 0.6f;  // metres above the top that the level still shows
     int table_edge = 1;          // 1: cut the level at the table and draw its base; 0: no cut
     float table_yaw = 0;         // degrees, on top of the game camera's heading
     int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
@@ -94,7 +95,7 @@ std::filesystem::path cfg_path;
 std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
-const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_edge",
+const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_ceiling", "table_edge",
                       "table_yaw", "eye_size", "eye_rate", "snap_angle", "hud_panel"};
 
 void set_key(const std::string &k, const std::string &v) {
@@ -104,6 +105,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "table_scale") cfg.table_scale = std::clamp(f, 0.02f, 10.0f);
     else if (k == "table_size") cfg.table_size = std::clamp(f, 0.2f, 3.0f);
     else if (k == "table_depth") cfg.table_depth = std::clamp(f, 0.0f, 2.0f);
+    else if (k == "table_ceiling") cfg.table_ceiling = std::clamp(f, 0.05f, 5.0f);
     else if (k == "table_edge") cfg.table_edge = int(f) ? 1 : 0;
     else if (k == "table_yaw") cfg.table_yaw = std::fmod(f, 360.0f);
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
@@ -118,6 +120,7 @@ std::string get_key(const std::string &k) {
     else if (k == "table_scale") std::snprintf(b, sizeof b, "%.4f", cfg.table_scale);
     else if (k == "table_size") std::snprintf(b, sizeof b, "%.3f", cfg.table_size);
     else if (k == "table_depth") std::snprintf(b, sizeof b, "%.3f", cfg.table_depth);
+    else if (k == "table_ceiling") std::snprintf(b, sizeof b, "%.3f", cfg.table_ceiling);
     else if (k == "table_edge") std::snprintf(b, sizeof b, "%d", cfg.table_edge);
     else if (k == "table_yaw") std::snprintf(b, sizeof b, "%.1f", cfg.table_yaw);
     else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
@@ -951,20 +954,20 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
-    float t_dist, t_height, t_size, t_depth;
+    float t_dist, t_height, t_size, t_depth, t_ceiling;
     int t_edge;
     {
         std::lock_guard lk(cfg_lock);
         t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
-        t_edge = cfg.table_edge;
+        t_ceiling = cfg.table_ceiling, t_edge = cfg.table_edge;
     }
     // the table's sides and floor as play-space planes (inside >= 0), then in world space
-    double edges[20] = {};
+    double edges[24] = {};
     {
-        const double half = t_size / 2, cz = -t_dist, fy = t_height - t_depth;
-        const double rows[5][4] = {{1, 0, 0, half}, {-1, 0, 0, half}, {0, 0, 1, half - cz}, {0, 0, -1, half + cz},
-                                   {0, 1, 0, -fy}};
-        for (int r = 0; r < 5; r++)
+        const double half = t_size / 2, cz = -t_dist, fy = t_height - t_depth, cy = t_height + t_ceiling;
+        const double rows[6][4] = {{1, 0, 0, half}, {-1, 0, 0, half}, {0, 0, 1, half - cz}, {0, 0, -1, half + cz},
+                                   {0, 1, 0, -fy}, {0, -1, 0, cy}};
+        for (int r = 0; r < 6; r++)
             for (int c = 0; c < 4; c++) {
                 double v = 0;
                 for (int k = 0; k < 4; k++) v += rows[r][k] * table.m[k * 4 + c];
@@ -979,10 +982,18 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         wi.timeout = XR_INFINITE_DURATION;
         xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
     }
-    SDL_GPUTransferBuffer *dumps[3] = {};
+    SDL_GPUTransferBuffer *dumps[2] = {};
+    struct PartDump {
+        std::string name;
+        SDL_GPUTransferBuffer *tb;
+        SDL_GPUTexture *tex;
+    };
+    std::vector<PartDump> part_dumps;
     int lw = 0, lh = 0, bw = 0, bh = 0;
     SDL_GPUTexture *top = pica::gpu::vr_live_lcd(true, &lw, &lh);
     SDL_GPUTexture *bottom = xr.course ? nullptr : pica::gpu::vr_live_lcd(false, &bw, &bh);
+    // the sky colour wherever the dome doesn't reach: the game's own, from the top of its view
+    if (xr.course && top) pica::gpu::vr_live_sky_fill(cmd, top, 0.005f); // about 2 s to follow
     bool overlay_pass = false;
     auto draw_eye = [&](const XrView &view, SDL_GPUTexture *target, int e) {
         const M4 p = projection(view.fov, NEAR_M, FAR_M);
@@ -1067,21 +1078,34 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             SDL_DownloadFromGPUTexture(cp, &src, &dst);
             SDL_EndGPUCopyPass(cp);
         }
-        if (!xr.described && info.overlay) {
-            // the draws left off the table, alone, from the left eye (what the overlay rule took)
-            static SDL_GPUTexture *ov = nullptr;
-            if (!ov) ov = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
-            overlay_pass = true;
-            draw_eye(dv[0], ov, 0);
-            overlay_pass = false;
-            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr.w * xr.h * 4, 0};
-            dumps[2] = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
-            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
-            SDL_GPUTextureRegion src{};
-            src.texture = ov, src.w = xr.w, src.h = xr.h, src.d = 1;
-            SDL_GPUTextureTransferInfo dst{dumps[2], 0, xr.w, xr.h};
-            SDL_DownloadFromGPUTexture(cp, &src, &dst);
-            SDL_EndGPUCopyPass(cp);
+        if (!xr.described) {
+            // left-eye pictures of parts of the frame (what each rule took), first dump only
+            struct Part {
+                std::string name;
+                int mask, draw;
+                bool translucent, overlay;
+            };
+            std::vector<Part> parts = {{"overlay", -1, -1, false, true}, {"sky", 1 << 1, -1, false, false},
+                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false}};
+            for (int i : pica::gpu::vr_live_translucent())
+                if (parts.size() < 24) parts.push_back({"draw" + std::to_string(i), 1, i, false, false});
+            for (auto &pt : parts) {
+                SDL_GPUTexture *t = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
+                overlay_pass = pt.overlay;
+                pica::gpu::vr_live_debug(pt.mask, pt.draw, pt.translucent);
+                draw_eye(dv[0], t, 0);
+                pica::gpu::vr_live_debug(-1, -1, false);
+                overlay_pass = false;
+                SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr.w * xr.h * 4, 0};
+                SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+                SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+                SDL_GPUTextureRegion src{};
+                src.texture = t, src.w = xr.w, src.h = xr.h, src.d = 1;
+                SDL_GPUTextureTransferInfo dst{tb, 0, xr.w, xr.h};
+                SDL_DownloadFromGPUTexture(cp, &src, &dst);
+                SDL_EndGPUCopyPass(cp);
+                part_dumps.push_back({pt.name, tb, t});
+            }
         }
     }
     const double t1 = now_s();
@@ -1104,16 +1128,17 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             save_png(dumps[e], xr.dump_dir + "/" + dump + "_eye" + std::to_string(e) + ".png");
             SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[e]);
         }
-        if (dumps[2]) {
-            save_png(dumps[2], xr.dump_dir + "/" + dump + "_overlay.png");
-            SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[2]);
+        for (auto &pd : part_dumps) {
+            save_png(pd.tb, xr.dump_dir + "/" + dump + "_" + pd.name + ".png");
+            SDL_ReleaseGPUTransferBuffer(xr.dev, pd.tb);
+            SDL_ReleaseGPUTexture(xr.dev, pd.tex);
         }
         LOG("[vr-dump] %s: course %d, frame %llu, %d world (%d cached), %d sky, %d hud draws, anchor %.0f %.0f %.0f "
-            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay draws left out",
+            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay and %d backdrop draws left out",
             dump, int(xr.course), (unsigned long long)info.serial, info.world, info.cached, info.sky, info.hud,
             xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
             double(xr.diag_pos[0]),
-            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay);
+            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
         if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
     }
     return true;

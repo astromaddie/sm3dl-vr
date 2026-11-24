@@ -2,8 +2,8 @@
 // moves a captured clip-space vertex to another eye:
 //   E = P_eye * V_eye * T_table * V_cap^-1 * P_cap^-1
 // The PICA depth rules stay as in pica.vert: clip distances for z in [-w, 0], then the
-// game's depth scale and offset. The table's edges are five more clip distances: `box` and
-// `floor_plane` are the table's side planes and floor, already composed with the draw's way back
+// game's depth scale and offset. The table's edges are six more clip distances: `box`,
+// `floor_plane` and `ceiling_plane` are the table's side planes, floor and ceiling, already composed with the draw's way back
 // to world space, so each is one dot product with the captured vertex (zero rows: nothing cut).
 
 struct VSIn {
@@ -17,7 +17,7 @@ struct VSIn {
 
 struct VSOut {
     float4 position : SV_Position;
-    float3 clip : SV_ClipDistance0;
+    float4 clip : SV_ClipDistance0;
     float4 box : SV_ClipDistance1;
     [[vk::location(0)]] float4 color : TEXCOORD0;
     [[vk::location(1)]] float4 tc01 : TEXCOORD1;
@@ -33,6 +33,7 @@ struct VSOut {
     float4 opts;      // x: 1 = fog from the source depth (headset eyes; see wdepth below)
     row_major float4x4 box; // the table's four sides, inside >= 0
     float4 floor_plane;     // the table's floor, inside >= 0
+    float4 ceiling_plane;   // and its ceiling
 };
 
 VSOut main(VSIn v) {
@@ -40,7 +41,7 @@ VSOut main(VSIn v) {
     VSOut o;
     float z = p.z * depth.x + depth.y * p.w;
     o.position = float4(p.xy, z, p.w);
-    o.clip = float3(-p.z, p.z + p.w, dot(floor_plane, v.pos));
+    o.clip = float4(-p.z, p.z + p.w, dot(floor_plane, v.pos), dot(ceiling_plane, v.pos));
     o.box = mul(box, v.pos);
     o.color = v.color;
     o.tc01 = v.tc01;
@@ -51,6 +52,8 @@ VSOut main(VSIn v) {
     // set the W-buffer flag (which only steers fog in shaders that don't write depth) and get the
     // game's own depth here instead: what the fog would have seen from the game's camera.
     float zs = v.pos.z * depth.x + depth.y * v.pos.w;
-    o.wdepth = opts.x > 0.5 ? (v.pos.w != 0 ? zs / v.pos.w : 0) : z;
+    // A raw vertex behind the game's camera (w <= 0; the game never showed it, the table does) has
+    // no meaningful depth there: it gets the near plane's, so its triangles don't fog up white.
+    o.wdepth = opts.x > 0.5 ? (v.pos.w > 1e-3 ? zs / v.pos.w : depth.y) : z;
     return o;
 }

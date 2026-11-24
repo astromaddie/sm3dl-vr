@@ -29,11 +29,18 @@ VSOut vs_main(uint id : SV_VertexID) {
 
 cbuffer Frag : register(b0, space3) {
     float4 opts; // x: the least alpha (a dark backing under a HUD), y: 1 = colour is already premultiplied,
-                 // z: 1 = a flat colour (tint) instead of the texture
+                 // z: 1 = a flat colour (tint) instead of the texture; 2 = the average of a row of the
+                 // texture (uv_rect.y, from tint.x to tint.y), at weight opts.w (the sky fill)
     float4 tint;
 };
 
 float4 ps_main(VSOut i) : SV_Target0 {
+    if (opts.z > 1.5) {
+        float3 c = 0;
+        for (int k = 0; k < 8; k++)
+            c += image.Sample(image_sampler, float2(lerp(tint.x, tint.y, (k + 0.5) / 8.0), tint.z)).rgb;
+        return float4(c / 8.0 * opts.w, opts.w);
+    }
     if (opts.z > 0.5) return tint;
     float4 c = image.Sample(image_sampler, i.uv);
     float a = max(c.a, opts.x);
