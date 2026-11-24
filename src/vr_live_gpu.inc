@@ -904,11 +904,11 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     return info;
 }
 
-void vr_live_hud(bool on) {
-    vrl::hud_on = on;
+void vr_live_hud(bool strip, bool atlas) {
+    vrl::hud_on = atlas;
     // the course strip (course_hud_gpu.inc) is built while this is set; no centred pause menu,
     // the pause stays on the flat panels in the headset
-    if (on) enable_course_hud(true, false);
+    if (strip) enable_course_hud(true, false);
 }
 
 // one eye: the table (world and sky through E) when `world` is set, then the panels

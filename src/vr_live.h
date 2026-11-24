@@ -45,8 +45,9 @@ void vr_live_enable(bool enable);
 SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth);
 // held from vr_live_begin to the submit: the game doesn't drop textures meanwhile
 void vr_live_lock(bool lock);
-// build the HUD atlas from now on (the floating HUD); this also turns on the course strip
-void vr_live_hud(bool on);
+// the floating HUD: keep the lower screen's course strip (strip), and build the HUD atlas from
+// the next frames on (atlas: in a course; a menu's many 2D draws would only cost pipelines)
+void vr_live_hud(bool strip, bool atlas);
 // once per eye frame: takes the newest frame, uploads it if new, builds the HUD atlas
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
 // one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and

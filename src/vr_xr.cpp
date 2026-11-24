@@ -955,7 +955,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(xr.dev);
     if (!cmd) return false;
     pica::gpu::vr_live_lock(true);
-    pica::gpu::vr_live_hud(cfg.hud_mode == 0); // each frame: a desktop layout change can't turn the strip off
+    // each frame, so a desktop layout change can't turn the strip off
+    pica::gpu::vr_live_hud(cfg.hud_mode == 0, cfg.hud_mode == 0 && xr.course);
     const pica::gpu::VrLiveInfo info = pica::gpu::vr_live_begin(cmd);
     // a course frame is one with the table's world draws; anything else (menus, the map, the title)
     // goes on a flat panel in front of you
