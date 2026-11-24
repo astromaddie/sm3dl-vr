@@ -9,6 +9,7 @@ title's folder in Exe or StartDir. Keeps the id in Python: bash's signed
 """
 import glob
 import os
+import re
 import struct
 import sys
 
@@ -49,7 +50,8 @@ def main() -> int:
         for entry in shortcuts.values():
             exe = str(entry.get('Exe', entry.get('exe', '')))
             start = str(entry.get('StartDir', ''))
-            if folder in exe or folder in start:
+            # Whole folder names only: SM3DLFrame must not match SM3DLFrameVR.
+            if any(re.search(re.escape(folder) + r'(?![\w.-])', s) for s in (exe, start)):
                 found.add(entry.get('appid', entry.get('AppID')))
     if len(found) != 1:
         print(f'expected one shortcut for {title}, found {sorted(found)}', file=sys.stderr)
