@@ -119,7 +119,7 @@ The package (`<work>/package/SM3DLFrame`) holds the binary, the launcher, licenc
 How the x86-only pieces went:
 
 - Host checks: `CMakeLists.txt` takes `aarch64` Linux. `build_linux.py` still needs an x86_64 host, since it runs the Rust tools.
-- The xbyak JIT: `src/pica_shader_jit.cpp` only builds its emitter on x86-64. On AArch64 `find_compiled_shader` returns null and every vertex goes through the interpreter.
+- The xbyak JIT: `src/pica_shader_jit.cpp` only builds its emitter on x86-64. The first Frame build sent every vertex through the interpreter; since the speed path below, `src/pica_shader_jit_arm64.cpp` is the AArch64 JIT.
 - SSE: `src/sm3dl_simd.h` is `<immintrin.h>` on x86 and NEON versions of the 25 intrinsics the runtime uses on AArch64. `pica_shader_arithmetic.h` and the `prepare_runtime.py` edits (triangle path, colour clamp, coherent midpoint) include it instead.
 - Same results: `tools/steam_frame/simd_check.cpp` runs 200,000 random shader instructions (every opcode, random swizzles, NaNs, infinities, denormals) and the helper ops, built for both and hashed. Every value matches except the sign and payload of a NaN made from non-NaN inputs (x86 gives `0xFFC00000`, ARM `0x7FC00000`; NaN-ness itself always matches). The first runs found three real differences, now fixed: MOVA of an out-of-range float (FCVTZS saturates, CVTTSS2SI gives `INT32_MIN`), and LLVM turning MINPS/MAXPS-style selects and LIT's `fmax` into FMINNM/FMAXNM, which quiet a signalling NaN that x86 passes through. The whole build also uses `-ffp-contract=off` (x86 never fuses `a*b+c`) and `-fsigned-char`.
 - GCC 10's libstdc++ (sniper) has no `std::bit_cast` and no atomic `wait`/`notify`: `src/sniper_compat.h` is force-included for the first, and `src/sm3dl_atomic_wait.h` gives the vertex workers a short spin and a futex.
@@ -153,7 +153,35 @@ Where the time goes in 1-1 (`perf record -g`, 10 s, 8,738 samples):
 - About 193k vertices are shaded per guest frame, and the command thread spends 675 ms of every second waiting on shading plus 230 ms on draw setup.
 - The process only uses about 1.7 cores of the five Steam gives it (cpu3-7). `top -H` shows two threads at about 41% and the other vertex workers at 13 to 29%. Draws under 384 vertices run on the command thread alone, and the rest fork and join per draw.
 
-## What an AArch64 speed path needs
+## Speed path: AArch64 vertex JIT (2026-11-24)
+
+`src/pica_shader_jit_arm64.cpp` is the AArch64 counterpart of the xbyak JIT. It runs the same flow code (`pica_shader_flow.h`) and emits NEON through a small hand-written encoder, about 45 instruction forms. I went with a hand emitter over oaknut because that's all it needs, it adds no third-party code, and oaknut's C++20 library use is a risk against sniper's GCC 10 libstdc++. PICA temporaries live in v16-v31, so only inputs, uniforms and outputs touch memory. It covers what the x86 JIT does plus LIT; EX2, LG2, BREAK and some loop and call mixes still go to the interpreter, per program.
+
+Matching the interpreter bit for bit:
+
+- Every step is the interpreter's instruction in the interpreter's operand order: FMUL plus the 0 * inf mask, MIN/MAX as compare and select (never FMINNM/FMAXNM), LIT's NaN rule as FMAXNM plus a NaN select, MOVA's FCVTZS fixed up to `INT32_MIN` for NaN and out of range, no fused multiply-add.
+- LLVM treats `fadd` and `fmul` as commutative, which changes which NaN comes out when two meet. Clang had compiled the dot product as `p2 + (p0 + p1)`, then `w + sum`. On AArch64 `pica_shader_arithmetic.h` now pins that order (and the vector FMUL/FADD order) with asm, so the interpreter gives what it gave before, and the JIT emits the same order.
+- `SuperMario3DLandRecompiled --verify-shader-jit [programs] [seed]` (also a ctest, 4000 programs) runs random programs through the interpreter and the JIT and compares every output bit. Programs mix every arithmetic op, random swizzles and masks, relative addressing, NaNs, infinities and denormals, and the flow the JIT compiles (IFU, IFC, CALL, CALLC, CALLU, JMPC, JMPU, LOOP). A mismatch is minimised and printed. Under qemu: 100,000 programs, 50,067 compiled, 400,536 vertices, no differences. On the Frame: 200,000 programs, 100,487 compiled, 803,896 vertices, no differences.
+- `SM3DL_VERIFY_VERTEX=1` on the Frame from boot through the opening, the World 1 map and into 1-1: about 550 M vertices drawn (most of them through compiled code, each of those compared against the interpreter), no differences.
+
+The game rewrites shader code 350 to 550 times a second in 1-1, mostly switching between the same few programs. Flushing the cache on every change cost 460 to 800 compiles and 25 to 42 ms a second per command thread, so the cache is keyed by the program's code and swizzle words (hashed, then compared in full). After the first seconds nothing recompiles. With `SM3DL_FPS` a `jit:` line every 5 s shows draws through compiled code and through the interpreter, compiles and shader revisions. About 17% of draws on one of the two command threads still use the interpreter; `run_shader` is under 0.5% of samples now.
+
+1-1, running right from the start, same build and route, `SM3DL_FPS` 5 s windows:
+
+| Build | Guest frames/s | Logic updates/s | Command thread ms per s | Draw setup ms per s | Vertex ms per s | Vertices/s |
+|---|---|---|---|---|---|---|
+| Interpreter (`SM3DL_INTERPRET_VERTEX=1`) | 24.1 to 27.7 | 12.0 to 13.8 | 931 to 940 | 227 to 248 | 651 to 681 | 4.4 to 4.9 M |
+| JIT | 40.5 to 43.9 | 20.1 to 22.1 | 887 to 893 | 378 to 408 | 439 to 462 | 7.5 to 8.2 M |
+
+Standing at the start of 1-1 the JIT build holds 29.9 logic updates a second at 50 to 58 guest frames, with the command thread at 595 to 780 ms a second. Running right through the opening stretch it doesn't yet: about 21 updates a second, 1.7x the interpreter. Per vertex the command thread's shading time went from about 140 ns to 58 ns.
+
+Where it goes now (`perf`, 10 s while running right): JIT'd code is 41% of all samples, spread over the vertex workers. On the command side `draw`'s fetch lambda is 6.7%, `shade_mapped` 4.7%, `gpu::triangle` 4.2%, `begin_draw` 3.3%. `top -H` shows the two busiest threads at about 42% each, so the command thread spends more than half of its 890 ms waiting, on the vertex workers' fork and join and on GPU fences in draw setup.
+
+## What's left on the speed path
+
+`SM3DL_VERTEX_GROUP` (vertices per woken worker, default 192) sets how big a draw has to be before it wakes more lanes; the split doesn't change results. With the JIT, waking a lane can cost more than shading a few hundred vertices, so a larger group may cut the join waits. Draw setup (`begin_draw`: surfaces, TEV and texture state, about 9 ms a guest frame) is now as big as shading and is the next thing to move off the command thread or overlap with the previous draw's shading. If both fall short, render at 30 guest frames a second on the Frame and let the VR side interpolate, which halves both.
+
+## What an AArch64 speed path needed (before the JIT)
 
 To reach 30 Hz logic with the 60 fps patch on, the command thread has to do the same work in about 40% of the time (from 935 ms a second at 25 frames to about 15 ms a frame at 60).
 
