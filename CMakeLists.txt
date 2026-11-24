@@ -36,6 +36,7 @@ set(UPSTREAM "${CMAKE_CURRENT_SOURCE_DIR}/build/upstream")
 set(RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/runtime")
 set(GENERATED "${CMAKE_CURRENT_SOURCE_DIR}/generated/sm3dl-eur")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+option(SM3DL_VR "Add the VR capture and replay hooks (desktop research builds) and, with OpenXR, the headset" OFF)
 if(WIN32)
     set(SDL3_DIR "${UPSTREAM}/SDL3-3.4.0/cmake")
     find_package(SDL3 REQUIRED CONFIG COMPONENTS SDL3)
@@ -50,17 +51,24 @@ else()
     set(SDL_SHARED OFF)
     set(SDL_STATIC ON)
     set(SDL_TEST_LIBRARY OFF)
-    add_subdirectory("${UPSTREAM}/SDL3-3.4.0-linux" "${CMAKE_CURRENT_BINARY_DIR}/sdl" EXCLUDE_FROM_ALL)
+    set(SM3DL_SDL_SOURCE "${UPSTREAM}/SDL3-3.4.0-linux")
+    if(SM3DL_VR)
+        # OpenXR needs SDL's Vulkan instance and device made by the runtime: a patched copy of SDL
+        # (tools/sdl_xr.py). The flat build uses SDL as it comes.
+        set(SM3DL_SDL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/sdl-xr-src")
+        execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/sdl_xr.py"
+                                "${UPSTREAM}/SDL3-3.4.0-linux" "${SM3DL_SDL_SOURCE}" COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    add_subdirectory("${SM3DL_SDL_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/sdl" EXCLUDE_FROM_ALL)
     set(DXC "${UPSTREAM}/dxc-linux-1.8.2505.1/bin/dxc")
 endif()
-option(SM3DL_VR "Add the VR capture and replay hooks (desktop research builds)" OFF)
 set(SM3DL_VR_ARGS)
 if(SM3DL_VR)
     set(SM3DL_VR_ARGS --vr)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     tools/prepare_runtime.py tools/alon_runtime.py tools/coherent_pica_fast.py tools/coherent_timer.py
-    tools/vr_runtime.py tools/frame_speed.py tools/pica_spec.py src/sm3dl_pica_variants.inc src/sm3dl_pica_spec.inc)
+    tools/vr_runtime.py tools/frame_speed.py tools/pica_spec.py tools/sdl_xr.py src/sm3dl_pica_variants.inc src/sm3dl_pica_spec.inc)
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/alon_runtime.py"
             "${UPSTREAM}/clockwork-master/runtime" "${RUNTIME}" ${SM3DL_VR_ARGS}
@@ -191,7 +199,29 @@ if(SM3DL_VR)
                 --symbol sm3dl_vr_replay --profile vs_6_0
         DEPENDS tools/compile_lcd.py src/vr_replay.hlsl "${DXC}"
         VERBATIM)
-    target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}" src/vr_camera.cpp)
+    foreach(entry vs ps)
+        set(header "${CMAKE_CURRENT_BINARY_DIR}/sm3dl_vr_panel_${entry}.inc")
+        add_custom_command(OUTPUT "${header}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_lcd.py"
+                    "${DXC}" "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_panel.hlsl" "${header}"
+                    --entry "${entry}_main" --symbol "sm3dl_vr_panel_${entry}" --profile "${entry}_6_0"
+            DEPENDS tools/compile_lcd.py src/vr_panel.hlsl "${DXC}"
+            VERBATIM)
+        target_sources(SuperMario3DLand PRIVATE "${header}")
+    endforeach()
+    target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}" src/vr_camera.cpp src/vr_xr.cpp)
     set_source_files_properties("${RUNTIME}/src/video/gpu/gpu.cpp" PROPERTIES OBJECT_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay_gpu.inc")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay_gpu.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/vr_live_gpu.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/vr_live.h")
+    # The headset (src/vr_xr.cpp): Linux with the OpenXR loader (the Frame build passes OpenXR_DIR)
+    if(NOT WIN32)
+        find_package(OpenXR CONFIG QUIET)
+    endif()
+    if(OpenXR_FOUND)
+        set_source_files_properties(src/vr_xr.cpp PROPERTIES COMPILE_DEFINITIONS SM3DL_VR_XR=1
+            INCLUDE_DIRECTORIES "${SM3DL_SDL_SOURCE}/src/video/khronos")
+        target_link_libraries(SuperMario3DLand PRIVATE OpenXR::openxr_loader ${CMAKE_DL_LIBS})
+        message(STATUS "VR: OpenXR headset support")
+    else()
+        set_source_files_properties(src/vr_xr.cpp PROPERTIES COMPILE_DEFINITIONS SM3DL_VR_XR=0)
+    endif()
 endif()

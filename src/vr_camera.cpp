@@ -78,7 +78,7 @@ void f_0032fcec_orig(Ctx *ctx); // draw an actor's models (r0 its draw object)
 }
 
 namespace pica::gpu { // the frozen-actor cache, src/vr_replay_gpu.inc
-void vr_cache_walk(const float view[12]);
+void vr_cache_walk(const float view[12], const float pau[9]); // pau: the camera's position, target, up
 void vr_cache_span(uint32_t lo, uint32_t hi, uint32_t actor, int mode); // 1 keep its draws, 2 or 3 check them
 void vr_cache_insert(uint32_t at, uint32_t actor);
 int vr_cache_state(uint32_t actor); // 0 none, 1 capturing, 2 cached, 3 or 4 drawn live
@@ -89,6 +89,10 @@ void vr_cache_log(uint32_t tick);
 
 namespace hle {
 void vr_hid_pump(); // hid.cpp (VR builds): one pad sample now, from vr_hid_script_input
+}
+
+namespace sm3dl_vr {
+void xr_hold_game(); // src/vr_xr.cpp: returns once the game may run (the headset isn't in standby)
 }
 
 namespace sm3dl_vr {
@@ -538,6 +542,9 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
     uint32_t stage = ctx->r[0];
     rendering = stage != 0;
     if (stage == 0) {
+        // the top of a dispatch, before the logic tick: the game waits here while the headset
+        // is in standby or unfocused, so nothing moves while nobody can see it
+        xr_hold_game();
         dispatches++;
         restore(ctx);
         if (probe_on && --probe.left == 0) probe_stop();
@@ -572,11 +579,14 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
     if (stage == 1 && frozen.on && frozen.cache) {
         // the draw walk follows, with this camera
         uint32_t cam = rd(ACTIVE);
-        float view[12] = {};
-        if (cam && rd(cam) == LOOKAT_VTABLE)
+        float view[12] = {}, pau[9] = {};
+        bool ok = cam && rd(cam) == LOOKAT_VTABLE;
+        if (ok) {
             for (int i = 0; i < 12; i++) view[i] = rdf(cam + 4 + 4 * uint32_t(i));
+            for (int i = 0; i < 9; i++) pau[i] = rdf(cam + 0x34 + 4 * uint32_t(i));
+        }
         frozen.walks++;
-        pica::gpu::vr_cache_walk(view);
+        pica::gpu::vr_cache_walk(view, ok ? pau : nullptr);
     }
 }
 

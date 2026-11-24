@@ -11,22 +11,26 @@
 #   frame.sh cmd 'LINE;LINE' [SHOT]    append control lines (hold/wait/tap/log); with SHOT, end with
 #                                      "shot SHOT" and fetch it into $FRAME_OUT
 #   frame.sh sample SECONDS            per-thread CPU (top -H) and the log so far, into $FRAME_OUT
-#   frame.sh stop                      stop our game, fetch the log, clean the test files
+#   frame.sh stop                      stop our game, fetch the log (and a VR run's dumps), clean
+#                                      the test files
+#   frame.sh refresh HZ                set the title's per-app SteamVR refresh rate (before launch)
 #   frame.sh release                   give the booking back
 #
 # Everything after claim checks that the booking is still ours first. The
-# test save lives in ~/.local/share/SM3DLFrame/test, never in the player's
+# test save lives in ~/.local/share/<title>/test, never in the player's
 # own userdata.
 #
 # FRAME_HOST (default frame), FRAME_LOCK (default ~/.local/bin/frame-lock.sh),
-# FRAME_SESSION (booking name), FRAME_PURPOSE, FRAME_OUT (default ./frame-run).
+# FRAME_SESSION (booking name), FRAME_PURPOSE, FRAME_OUT (default ./frame-run),
+# FRAME_TITLE (SM3DLFrame, or SM3DLFrameVR for the VR build). diag.env also gets
+# SM3DL_VR_DUMP_DIR (the test folder's dumps/); FRAME_DIAG_EXTRA adds more lines.
 set -euo pipefail
 
 host="${FRAME_HOST:-frame}"
 lock="${FRAME_LOCK:-$HOME/.local/bin/frame-lock.sh}"
 me="${FRAME_SESSION:-sm3dl-frame}"
 purpose="${FRAME_PURPOSE:-SM3DL Frame port (flat): install and unattended course run}"
-title=SM3DLFrame
+title="${FRAME_TITLE:-SM3DLFrame}"
 dir="/home/steamos/devkit-game/$title"
 state=".local/share/$title"
 test="$state/test"
@@ -116,7 +120,7 @@ start)
     fi
     remote "grep -q '^language=' ~/$test/userdata/settings.ini 2>/dev/null || echo language=1 >> ~/$test/userdata/settings.ini"
     # One-shot: the launcher sources this and deletes it.
-    remote "printf 'export SM3DL_DATA_DIR=%s\nexport SM3DL_CONTROL=%s\nexport SM3DL_FPS=1\nexport SM3DL_ALON_TRACE=1\nexport SM3DL_RUN_SECONDS=%s\n%s\n' \"\$HOME/$test/userdata\" \"\$HOME/$test/ctl\" '${FRAME_RUN_SECONDS:-900}' '${FRAME_DIAG_EXTRA:-}' > ~/$state/diag.env"
+    remote "mkdir -p ~/$test/dumps && printf 'export SM3DL_DATA_DIR=%s\nexport SM3DL_CONTROL=%s\nexport SM3DL_FPS=1\nexport SM3DL_ALON_TRACE=1\nexport SM3DL_RUN_SECONDS=%s\nexport SM3DL_VR_DUMP_DIR=%s\n%s\n' \"\$HOME/$test/userdata\" \"\$HOME/$test/ctl\" '${FRAME_RUN_SECONDS:-900}' \"\$HOME/$test/dumps\" '${FRAME_DIAG_EXTRA:-}' > ~/$state/diag.env"
     read -r id gameid < <(appid)
     remote "printf 'steam://rungameid/%s\n' $gameid > ~/.steam/steam.pipe"
     for _ in $(seq 1 30); do
@@ -168,14 +172,22 @@ stop)
     stop_own || true
     mkdir -p "$out"
     scp -q "$host:$state/logs/run.log" "$out/run.log" || true
+    scp -q -r "$host:$test/dumps" "$out/" 2>/dev/null || true
     remote "rm -rf ~/$test ~/$state/diag.env"
     echo "log: $out/run.log"
+    ;;
+refresh)
+    hz="${2:?refresh rate}"
+    ours
+    remote "pgrep -f '$binary'" && { echo "the title is running; set its refresh rate before launch" >&2; exit 1; }
+    read -r id gameid < <(appid)
+    remote "/opt/steamvr/bin/linuxarm64/vrcmd --set-settings-float steam.app.$id.preferredRefreshRate $hz >/dev/null 2>&1; /opt/steamvr/bin/linuxarm64/vrcmd --settings-float steam.app.$id.preferredRefreshRate"
     ;;
 release)
     "$lock" release "$me"
     ;;
 *)
-    sed -n '2,22p' "$0"
+    sed -n '2,27p' "$0"
     exit 2
     ;;
 esac

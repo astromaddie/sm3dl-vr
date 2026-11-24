@@ -1,0 +1,799 @@
+// Live per-eye replay for the headset (SM3DL_VR builds; included at the end of vr_replay_gpu.inc,
+// inside gpu.cpp's anonymous namespace). src/vr_xr.cpp drives it from its own thread.
+//
+// The game thread keeps every draw of each top-screen frame as it goes: the DrawRec state, the
+// triangles before the CPU back-face cull, a copy of its lighting and fog tables (the pool's
+// textures get reused), and the matrix back to world space, W = (P V)^-1, from the draw's P
+// (c86..c89) and the draw walk's camera view. A frozen actor's cached draws come in the same way,
+// with their own vertex buffer and W = (P_cap V_cap)^-1. At the top-screen transfer the frame's
+// draws into the top target become the current table content.
+//
+// The headset thread takes the newest frame once per eye frame, uploads its vertices once, and
+// draws each eye from the predicted head pose with
+//   E = P_eye * V_eye * T_table * W            (world draws, stencil shadow volumes, cached actors)
+//   E = P_eye * R_eye * R_table * S * W_sky    (the sky: around the head, without translation)
+// in the replay vertex stage, with the PICA cull mode done by the GPU. The frame's 2D draws go into
+// a HUD texture once per new frame. Replay pipelines are built on a worker thread, uber shader first
+// and then the draw's own fragment variant; a draw whose pipeline isn't ready yet is skipped, so the
+// eye loop never waits on a build.
+
+namespace vrl {
+
+std::atomic<bool> on{false};
+
+// ---- GPU objects other threads still use: released once nothing holds them ----
+std::mutex pin_lock;
+std::unordered_map<void *, int> pins;
+std::unordered_set<void *> deferred_buffers, deferred_textures;
+
+void pin(void *p) {
+    if (!p) return;
+    std::lock_guard lk(pin_lock);
+    pins[p]++;
+}
+void unpin(void *p) {
+    if (!p) return;
+    std::lock_guard lk(pin_lock);
+    auto it = pins.find(p);
+    if (it == pins.end() || --it->second > 0) return;
+    pins.erase(it);
+    if (deferred_buffers.erase(p)) SDL_ReleaseGPUBuffer(dev, static_cast<SDL_GPUBuffer *>(p));
+    if (deferred_textures.erase(p)) SDL_ReleaseGPUTexture(dev, static_cast<SDL_GPUTexture *>(p));
+}
+
+// ---- table copies: a small pool of 256x25 RG32F textures ----
+std::mutex lut_lock;
+std::vector<SDL_GPUTexture *> lut_free;
+SDL_GPUTexture *lut_take() {
+    {
+        std::lock_guard lk(lut_lock);
+        if (!lut_free.empty()) {
+            SDL_GPUTexture *t = lut_free.back();
+            lut_free.pop_back();
+            return t;
+        }
+    }
+    return make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+}
+void lut_give(SDL_GPUTexture *t) {
+    std::lock_guard lk(lut_lock);
+    lut_free.push_back(t);
+}
+
+enum Kind : int { WORLD = 0, SKY = 1, HUD = 2, OTHER = 3 };
+
+struct LiveDraw {
+    PipelineKey key{};
+    uint32_t cull = 0;
+    int kind = OTHER;
+    Surface *color = nullptr;
+    bool has_depth = false;
+    SDL_GPUTexture *tex[3] = {};
+    SDL_GPUSampler *samp[3] = {};
+    FragUniforms fu{};
+    float depth_map[4] = {};
+    uint8_t stencil_ref = 0;
+    SDL_FColor blend_const{};
+    SDL_GPUTexture *lut = nullptr; // own copy (lut_own) or a cached actor's (pinned)
+    bool lut_own = false;
+    SDL_GPUBuffer *vbuf = nullptr; // a cached actor's vertices (pinned); null: the frame's own
+    uint32_t first = 0, count = 0;
+    double w[16] = {};              // clip -> world (WORLD), clip -> camera-centred world (SKY), unused (HUD)
+    int batch_index = -1;           // while its batch hasn't gone out
+    bool fog = false;
+};
+
+struct Frame {
+    uint64_t serial = 0;
+    std::vector<LiveDraw> draws;
+    std::vector<GpuVertex> verts;
+    float pau[9] = {};    // the walk's camera: position, target, up
+    bool have_camera = false;
+    float clear[4] = {0, 0, 0, 1};
+    uint32_t tw = 0, th = 0;
+    int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0;
+    // the headset thread's: the uploaded vertices and the HUD picture
+    SDL_GPUBuffer *vbuf = nullptr;
+    uint32_t vbuf_bytes = 0;
+    bool uploaded = false;
+    ~Frame();
+};
+
+std::mutex vbuf_lock;
+std::vector<std::pair<SDL_GPUBuffer *, uint32_t>> vbuf_free;
+
+Frame::~Frame() {
+    for (LiveDraw &d : draws) {
+        if (d.lut && d.lut_own) lut_give(d.lut);
+        else if (d.lut) unpin(d.lut);
+        if (d.vbuf) unpin(d.vbuf);
+    }
+    if (vbuf) {
+        std::lock_guard lk(vbuf_lock);
+        vbuf_free.push_back({vbuf, vbuf_bytes});
+    }
+}
+
+// the game side (command threads, one at a time under gsp's lock)
+std::unique_ptr<Frame> building;
+LiveDraw cur_draw;
+bool cur_valid = false;
+size_t cur_first = 0;
+float walk_pau[9] = {};
+bool walk_pau_ok = false;
+std::vector<size_t> pending; // draws of `building` waiting for their batch's flush
+uint64_t serial = 0;
+
+// shared with the headset thread
+std::mutex frame_lock;
+std::shared_ptr<Frame> latest;
+std::atomic<uint64_t> published{0}, top_frames{0};
+uint32_t lcd_top = 0, lcd_bottom = 0; // LCD addresses (display_transfer)
+
+void mat4_mul(const double *a, const double *b, double *out) {
+    double r[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double s = 0;
+            for (int k = 0; k < 4; k++) s += a[i * 4 + k] * b[k * 4 + j];
+            r[i * 4 + j] = s;
+        }
+    std::memcpy(out, r, sizeof r);
+}
+bool mat4_inv(const double *m, double *out) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : double(j - 4 == i);
+    for (int c = 0; c < 4; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 4; r++)
+            if (std::fabs(a[r][c]) > std::fabs(a[piv][c])) piv = r;
+        if (std::fabs(a[piv][c]) < 1e-30) return false;
+        if (piv != c)
+            for (int j = 0; j < 8; j++) std::swap(a[c][j], a[piv][j]);
+        double d = a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] /= d;
+        for (int r = 0; r < 4; r++)
+            if (r != c) {
+                double f = a[r][c];
+                for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+            }
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out[i * 4 + j] = a[i][j + 4];
+    return true;
+}
+void apply(const double *m, const float *p, double out[4]) {
+    for (int i = 0; i < 4; i++)
+        out[i] = m[i * 4] * p[0] + m[i * 4 + 1] * p[1] + m[i * 4 + 2] * p[2] + m[i * 4 + 3] * p[3];
+}
+
+size_t last_verts = 0;
+void start_frame() {
+    building = std::make_unique<Frame>();
+    building->serial = ++serial;
+    building->verts.reserve(last_verts + last_verts / 8);
+    pending.clear();
+}
+// SM3DL_VR_LIVE_FILE=<path> (measuring only): keep frames only while the file exists
+std::string live_file;
+bool live_now = true;
+uint64_t live_checked = 0;
+
+} // namespace vrl
+
+// ---- hooks from the capture code above (begin_draw, triangles, end_draw, flush, transfers) ----
+
+void vrl_note_key(const PipelineKey &k) {
+    vrl::cur_valid = false;
+    if (!vrl::on.load(std::memory_order_relaxed) || !vrl::live_now) return;
+    if (!vrl::building) vrl::start_frame();
+    vrl::LiveDraw &d = vrl::cur_draw;
+    d = vrl::LiveDraw{};
+    d.key = k;
+    d.cull = cur_cull;
+    d.kind = vrl::OTHER;
+    float p[16];
+    if (vrc::projection_at(vs.f, p)) {
+        // the walk this draw came from has its camera
+        std::lock_guard lk(vrc::lock);
+        vrc::Walk *walk = nullptr;
+        const vrc::Span *span = nullptr;
+        if (!vrc::find(vr_cmd_word, walk, span)) walk = vrc::walk_of(vrc::jump_gen);
+        if (!walk && !vrc::walks.empty()) walk = &vrc::walks.back();
+        if (walk) {
+            double pv[16], v[16] = {}, pd[16];
+            for (int i = 0; i < 16; i++) pd[i] = p[i];
+            for (int i = 0; i < 12; i++) v[i] = walk->view[i];
+            v[15] = 1;
+            vrl::mat4_mul(pd, v, pv);
+            if (vrl::mat4_inv(pv, d.w)) d.kind = vrl::WORLD;
+            std::memcpy(vrl::walk_pau, walk->pau, sizeof vrl::walk_pau);
+            vrl::walk_pau_ok = walk->pau_ok;
+        }
+    }
+    vrl::cur_first = vrl::building->verts.size();
+    vrl::cur_valid = true;
+}
+
+void vrl_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2) {
+    if (!vrl::cur_valid) return;
+    auto &v = vrl::building->verts;
+    v.push_back(vr::raw_vertex(v0));
+    v.push_back(vr::raw_vertex(v1));
+    v.push_back(vr::raw_vertex(v2));
+}
+
+void vrl_end_draw(bool pushed) {
+    if (!vrl::cur_valid) return;
+    vrl::cur_valid = false;
+    vrl::Frame &f = *vrl::building;
+    vrl::LiveDraw &d = vrl::cur_draw;
+    d.first = uint32_t(vrl::cur_first);
+    d.count = uint32_t(f.verts.size() - vrl::cur_first);
+    if (!d.count) return;
+    const DrawRec &r = cur;
+    d.color = r.color;
+    d.has_depth = r.depth != nullptr;
+    for (int u = 0; u < 3; u++) d.tex[u] = r.tex[u], d.samp[u] = r.samp[u];
+    d.fu = r.fu;
+    std::memcpy(d.depth_map, r.depth_map, sizeof d.depth_map);
+    d.stencil_ref = r.stencil_ref;
+    d.blend_const = r.blend_const;
+    if (d.kind == vrl::OTHER) {
+        // 2D: every vertex at w == 1 (the HUD, text); else a draw without a usable P (left out)
+        bool flat = true;
+        for (uint32_t i = 0; i < std::min<uint32_t>(d.count, 6) && flat; i++)
+            flat = std::fabs(f.verts[d.first + i].pos[3] - 1.0f) < 1e-4f;
+        if (flat) d.kind = vrl::HUD;
+    }
+    if (d.kind == vrl::WORLD && vrl::walk_pau_ok) {
+        // the sky: a sphere around the camera, far out, every vertex at about the same distance
+        const float *cam = vrl::walk_pau;
+        double dist[3];
+        const uint32_t at[3] = {d.first, d.first + d.count / 2, d.first + d.count - 1};
+        for (int i = 0; i < 3; i++) {
+            double q[4];
+            vrl::apply(d.w, f.verts[at[i]].pos, q);
+            double x = q[3] != 0 ? q[0] / q[3] - cam[0] : 0, y = q[3] != 0 ? q[1] / q[3] - cam[1] : 0,
+                   z = q[3] != 0 ? q[2] / q[3] - cam[2] : 0;
+            dist[i] = std::sqrt(x * x + y * y + z * z);
+        }
+        double lo = std::min({dist[0], dist[1], dist[2]}), hi = std::max({dist[0], dist[1], dist[2]});
+        if (lo > 40000 && hi < lo * 1.05) {
+            d.kind = vrl::SKY;
+            double t[16] = {1, 0, 0, -cam[0], 0, 1, 0, -cam[1], 0, 0, 1, -cam[2], 0, 0, 0, 1};
+            vrl::mat4_mul(t, d.w, d.w);
+        }
+    }
+    // fog in an eye reads the game's own depth (vr_replay.hlsl): set the W-buffer flag, which in
+    // a shader that doesn't write depth only picks where fog takes its depth from
+    if ((d.fu.flags[0] & 2) && !d.key.wdepth) {
+        d.fog = true;
+        d.fu.flags[0] |= 32;
+        if (d.key.spec) d.key.spec = pica_spec_variant(d.fu);
+    }
+    d.batch_index = pushed ? int(batch.size()) - 1 : -1;
+    f.draws.push_back(d);
+    vrl::pending.push_back(f.draws.size() - 1);
+    if (!pushed) {
+        // nothing of it survived the CPU cull in the game's view: its tables are the current ones
+        f.draws.back().batch_index = -2;
+    }
+}
+
+// flush, after the uploads and before the batch's draws: each pending draw's tables, copied
+void vrl_before_draws(SDL_GPUCommandBuffer *cmd) {
+    if (!vrl::building || vrl::pending.empty()) return;
+    std::vector<std::pair<SDL_GPUTexture *, SDL_GPUTexture *>> copies;
+    for (size_t i : vrl::pending) {
+        vrl::LiveDraw &d = vrl::building->draws[i];
+        SDL_GPUTexture *source = lut_tex;
+        if (d.batch_index >= 0 && size_t(d.batch_index) < batch.size() && batch[size_t(d.batch_index)].lut)
+            source = batch[size_t(d.batch_index)].lut;
+        SDL_GPUTexture *copy = nullptr;
+        for (const auto &[from, to] : copies)
+            if (from == source) copy = to;
+        if (!copy) {
+            copy = vrl::lut_take();
+            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureLocation from{}, to{};
+            from.texture = source, to.texture = copy;
+            SDL_CopyGPUTextureToTexture(pass, &from, &to, 256, 25, 1, false);
+            SDL_EndGPUCopyPass(pass);
+            copies.push_back({source, copy});
+            d.lut_own = true; // the first draw that copies it owns it
+        }
+        d.lut = copy;
+    }
+    // copies shared by several draws: one owner each, the rest point at it (released with the frame)
+    vrl::pending.clear();
+}
+
+// a cached frozen actor's draw going into the batch (vr_cache_emit)
+void vrl_cached(const DrawRec &r, const vrc::CDraw &c, Surface *color) {
+    if (!vrl::on.load(std::memory_order_relaxed) || !vrl::live_now) return;
+    if (!vrl::building) vrl::start_frame();
+    vrl::LiveDraw d;
+    d.key = c.key;
+    d.cull = c.cull;
+    d.kind = vrl::WORLD;
+    d.color = color;
+    d.has_depth = r.depth != nullptr;
+    for (int u = 0; u < 3; u++) d.tex[u] = r.tex[u], d.samp[u] = r.samp[u];
+    d.fu = r.fu;
+    std::memcpy(d.depth_map, r.depth_map, sizeof d.depth_map);
+    d.stencil_ref = r.stencil_ref;
+    d.blend_const = r.blend_const;
+    d.lut = c.lut;
+    d.vbuf = c.vbuf;
+    d.first = 0, d.count = uint32_t(c.raw.size());
+    for (int i = 0; i < 16; i++) d.w[i] = c.unproject[i];
+    if ((d.fu.flags[0] & 2) && !d.key.wdepth) {
+        d.fog = true;
+        d.fu.flags[0] |= 32;
+        if (d.key.spec) d.key.spec = pica_spec_variant(d.fu);
+    }
+    vrl::pin(d.lut), vrl::pin(d.vbuf);
+    vrl::building->draws.push_back(d);
+    vrl::building->cached++;
+}
+
+// the cache drops a buffer or table copy: later if a frame still draws it
+void vrl_release_buffer(SDL_GPUBuffer *b) {
+    if (!b) return;
+    std::lock_guard lk(vrl::pin_lock);
+    if (vrl::pins.count(b)) vrl::deferred_buffers.insert(b);
+    else SDL_ReleaseGPUBuffer(dev, b);
+}
+void vrl_release_texture(SDL_GPUTexture *t) {
+    if (!t) return;
+    std::lock_guard lk(vrl::pin_lock);
+    if (vrl::pins.count(t)) vrl::deferred_textures.insert(t);
+    else SDL_ReleaseGPUTexture(dev, t);
+}
+
+void vrl_fill(Surface *s, uint32_t value, uint32_t control) {
+    if (!vrl::on.load(std::memory_order_relaxed) || s->depth || s->height != 400) return;
+    if (!vrl::building) vrl::start_frame();
+    uint8_t bytes[4];
+    std::memcpy(bytes, &value, 4);
+    uint32_t width = (control >> 8) & 3;
+    Rgba c = width == 2 && s->format == FB_RGBA8 ? fb_decode(FB_RGBA8, bytes) : fb_decode(s->format, bytes);
+    vrl::building->clear[0] = c.r / 255.0f, vrl::building->clear[1] = c.g / 255.0f;
+    vrl::building->clear[2] = c.b / 255.0f, vrl::building->clear[3] = 1;
+}
+
+// display_transfer, after its flush: a finished top-screen frame becomes the table content
+void vrl_transfer(Surface *src, bool top, bool right_eye) {
+    if (!vrl::on.load(std::memory_order_relaxed) || !top || right_eye || !src) return;
+    if (!vrl::live_file.empty() && vrl::top_frames++ % 30 == 0) {
+        std::error_code ec;
+        const bool was = vrl::live_now;
+        vrl::live_now = std::filesystem::exists(vrl::live_file, ec);
+        if (was != vrl::live_now) LOG("vr: live frames %s", vrl::live_now ? "kept" : "not kept (measuring)");
+    }
+    if (!vrl::building) return;
+    if (vrl::live_file.empty()) vrl::top_frames++;
+    vrl::last_verts = vrl::building->verts.size();
+    std::unique_ptr<vrl::Frame> f = std::move(vrl::building);
+    vrl::start_frame();
+    // only the draws into this target; the rest (the lower screen, render-to-texture) are done
+    std::vector<vrl::LiveDraw> keep;
+    keep.reserve(f->draws.size());
+    std::vector<SDL_GPUTexture *> owned; // table copies made for this frame (several draws can share one)
+    for (vrl::LiveDraw &d : f->draws) {
+        if (d.lut && d.lut_own) owned.push_back(d.lut);
+        if (d.color == src && d.kind != vrl::OTHER) {
+            keep.push_back(d);
+            keep.back().lut_own = false;
+        } else {
+            f->skipped++;
+            if (d.vbuf) vrl::unpin(d.lut), vrl::unpin(d.vbuf); // a cached actor's, pinned
+        }
+        d.lut = nullptr, d.vbuf = nullptr, d.lut_own = false;
+    }
+    // each copy a kept draw reads gets one owner there; the others go back to the pool
+    for (SDL_GPUTexture *t : owned) {
+        bool used = false;
+        for (vrl::LiveDraw &d : keep)
+            if (d.lut == t && !d.vbuf && !used) d.lut_own = true, used = true;
+        if (!used) vrl::lut_give(t);
+    }
+    f->draws.swap(keep);
+    for (const vrl::LiveDraw &d : f->draws) {
+        if (d.kind == vrl::WORLD) f->world++;
+        else if (d.kind == vrl::SKY) f->sky++;
+        else if (d.kind == vrl::HUD) f->hud++;
+    }
+    f->tw = src->tw, f->th = src->th;
+    std::memcpy(f->pau, vrl::walk_pau, sizeof f->pau);
+    f->have_camera = vrl::walk_pau_ok;
+    std::shared_ptr<vrl::Frame> shared(f.release());
+    {
+        std::lock_guard lk(vrl::frame_lock);
+        vrl::latest = std::move(shared);
+    }
+    vrl::published++;
+}
+
+void vrl_lcd(uint32_t out, bool land_top, bool land_bottom) {
+    if (land_top) vrl::lcd_top = out;
+    if (land_bottom) vrl::lcd_bottom = out;
+}
+
+// ---- the headset side (src/vr_xr.cpp's thread) ----
+namespace vrl {
+
+SDL_GPUShader *vs_eye = nullptr, *vs_panel = nullptr, *fs_panel = nullptr;
+SDL_GPUGraphicsPipeline *panel_pipe = nullptr;
+int winding = 0;
+
+std::mutex pl_lock;
+std::condition_variable pl_wake;
+std::deque<std::pair<std::string, std::pair<PipelineKey, uint32_t>>> pl_jobs;
+std::unordered_set<std::string> pl_queued;
+std::unordered_map<std::string, SDL_GPUGraphicsPipeline *> pl_ready;
+std::atomic<uint64_t> pl_built{0};
+double pl_build_ms = 0;
+
+std::string pl_key(const PipelineKey &k, uint32_t cull) {
+    std::string s(reinterpret_cast<const char *>(&k), sizeof k);
+    s += char(cull);
+    return s;
+}
+
+SDL_GPUGraphicsPipeline *build_eye_pipeline(const PipelineKey &k, uint32_t cull) {
+    SDL_GPUVertexBufferDescription vb{};
+    vb.slot = 0, vb.pitch = sizeof(GpuVertex), vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    SDL_GPUVertexAttribute attrs[6];
+    for (uint32_t i = 0; i < 6; i++) attrs[i] = {i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, i * 16};
+    SDL_GPUColorTargetDescription color{};
+    color.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    auto &b = color.blend_state;
+    b.enable_blend = k.blend;
+    b.color_blend_op = blend_op(k.blend_cfg), b.alpha_blend_op = blend_op(k.blend_cfg >> 8);
+    b.src_color_blendfactor = blend_factor(k.blend_cfg >> 16), b.dst_color_blendfactor = blend_factor(k.blend_cfg >> 20);
+    b.src_alpha_blendfactor = blend_factor(k.blend_cfg >> 24), b.dst_alpha_blendfactor = blend_factor(k.blend_cfg >> 28);
+    b.enable_color_write_mask = true;
+    b.color_write_mask = k.color_mask;
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vs_eye, info.fragment_shader = pica_fragment(k);
+    info.vertex_input_state.vertex_buffer_descriptions = &vb;
+    info.vertex_input_state.num_vertex_buffers = 1;
+    info.vertex_input_state.vertex_attributes = attrs;
+    info.vertex_input_state.num_vertex_attributes = 6;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    if (cull == 1 || cull == 2) {
+        bool keep_cw = (cull == 1) != (winding != 0);
+        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+        info.rasterizer_state.front_face = keep_cw ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    } else {
+        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    }
+    info.rasterizer_state.enable_depth_clip = false;
+    auto &ds = info.depth_stencil_state;
+    // every eye pass has a depth target: a draw without one in the game just doesn't test or write
+    ds.enable_depth_test = true;
+    ds.compare_op = k.has_depth && k.depth_test ? compare_op(k.depth_func) : SDL_GPU_COMPAREOP_ALWAYS;
+    ds.enable_depth_write = k.has_depth && k.depth_write;
+    ds.enable_stencil_test = k.has_depth && k.stencil;
+    SDL_GPUStencilOpState so{stencil_op(k.stencil_fail), stencil_op(k.stencil_zpass), stencil_op(k.stencil_zfail),
+                             compare_op(k.stencil_func)};
+    ds.front_stencil_state = ds.back_stencil_state = so;
+    ds.compare_mask = k.stencil_read, ds.write_mask = k.stencil_write;
+    info.target_info.color_target_descriptions = &color;
+    info.target_info.num_color_targets = 1;
+    info.target_info.has_depth_stencil_target = true;
+    info.target_info.depth_stencil_format = depth_format;
+    return SDL_CreateGPUGraphicsPipeline(dev, &info);
+}
+
+void pl_worker() {
+    for (;;) {
+        std::pair<std::string, std::pair<PipelineKey, uint32_t>> job;
+        {
+            std::unique_lock lk(pl_lock);
+            pl_wake.wait(lk, [] { return !pl_jobs.empty(); });
+            job = pl_jobs.front();
+            pl_jobs.pop_front();
+        }
+        const int64_t t0 = now_ns();
+        SDL_GPUGraphicsPipeline *p = build_eye_pipeline(job.second.first, job.second.second);
+        const double ms = (now_ns() - t0) / 1e6;
+        if (!p) LOG("vr: eye pipeline: %s", SDL_GetError());
+        std::lock_guard lk(pl_lock);
+        pl_ready[job.first] = p;
+        pl_built++, pl_build_ms += ms;
+    }
+}
+
+// the pipeline for a draw now: its own variant, else the uber shader's, else none yet (queued)
+SDL_GPUGraphicsPipeline *eye_pipeline(const PipelineKey &k, uint32_t cull) {
+    PipelineKey base = k;
+    base.spec = 0;
+    const std::string want = pl_key(k, cull), fallback = pl_key(base, cull);
+    std::lock_guard lk(pl_lock);
+    auto it = pl_ready.find(want);
+    if (it != pl_ready.end() && it->second) return it->second;
+    auto queue = [&](const std::string &key, const PipelineKey &pk) {
+        if (pl_queued.insert(key).second) pl_jobs.push_back({key, {pk, cull}}), pl_wake.notify_one();
+    };
+    queue(fallback, base); // the uber shader's first: it comes up sooner
+    if (k.spec) queue(want, k);
+    auto f = pl_ready.find(fallback);
+    return f != pl_ready.end() ? f->second : nullptr;
+}
+
+std::shared_ptr<Frame> eye_frame;     // the frame this eye frame draws
+std::vector<SDL_GPUGraphicsPipeline *> eye_pipes;
+SDL_GPUTexture *hud_tex = nullptr, *hud_depth = nullptr;
+uint32_t hud_w = 0, hud_h = 0;
+uint64_t hud_serial = 0;
+int hud_rot = 1; // quarter turns from the rotated top target to an upright HUD
+struct EyeStats {
+    uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0;
+} stats;
+
+void init_headset() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (const char *e = std::getenv("SM3DL_VR_WINDING")) winding = std::atoi(e);
+    if (const char *e = std::getenv("SM3DL_VR_HUD_ROT")) hud_rot = std::atoi(e) & 3;
+    vs_eye = make_shader(sm3dl_vr_replay, sizeof sm3dl_vr_replay, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    vs_panel = make_shader(sm3dl_vr_panel_vs, sizeof sm3dl_vr_panel_vs, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    fs_panel = make_shader(sm3dl_vr_panel_ps, sizeof sm3dl_vr_panel_ps, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+    SDL_GPUColorTargetDescription color{};
+    color.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    auto &b = color.blend_state;
+    b.enable_blend = true;
+    b.color_blend_op = b.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    b.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE, b.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    b.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE, b.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    SDL_GPUGraphicsPipelineCreateInfo info{};
+    info.vertex_shader = vs_panel, info.fragment_shader = fs_panel;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.depth_stencil_state.enable_depth_test = true;
+    info.depth_stencil_state.enable_depth_write = true;
+    info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+    info.target_info.color_target_descriptions = &color;
+    info.target_info.num_color_targets = 1;
+    info.target_info.has_depth_stencil_target = true;
+    info.target_info.depth_stencil_format = depth_format;
+    panel_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
+    if (!panel_pipe) LOG("vr: panel pipeline: %s", SDL_GetError());
+    std::thread(pl_worker).detach();
+}
+
+void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &f, int kind_mask, const double *world,
+               const double *sky, uint32_t w, uint32_t h) {
+    SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
+    SDL_Rect sc{0, 0, int(w), int(h)};
+    SDL_SetGPUViewport(pass, &vp);
+    SDL_SetGPUScissor(pass, &sc);
+    SDL_GPUGraphicsPipeline *bound = nullptr;
+    SDL_GPUBuffer *bound_vb = nullptr;
+    for (size_t i = 0; i < f.draws.size(); i++) {
+        const LiveDraw &d = f.draws[i];
+        if (!((kind_mask >> d.kind) & 1)) continue;
+        SDL_GPUGraphicsPipeline *p = eye_pipes[i];
+        if (!p) {
+            stats.waiting++;
+            continue;
+        }
+        SDL_GPUBuffer *vb = d.vbuf ? d.vbuf : f.vbuf;
+        if (!vb) continue;
+        if (p != bound) SDL_BindGPUGraphicsPipeline(pass, p), bound = p;
+        if (vb != bound_vb) {
+            SDL_GPUBufferBinding b{vb, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &b, 1);
+            bound_vb = vb;
+        }
+        SDL_SetGPUStencilReference(pass, d.stencil_ref);
+        SDL_SetGPUBlendConstants(pass, d.blend_const);
+        SDL_GPUTextureSamplerBinding tex[4] = {{d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]},
+                                               {d.lut ? d.lut : lut_tex, nearest_clamp}};
+        for (auto &t : tex)
+            if (!t.texture) t.texture = dummy_tex;
+        for (auto &t : tex)
+            if (!t.sampler) t.sampler = nearest_clamp;
+        SDL_BindGPUFragmentSamplers(pass, 0, tex, 4);
+        struct {
+            float depth[4];
+            float eye[16];
+            float opts[4];
+        } u{};
+        std::memcpy(u.depth, d.depth_map, sizeof u.depth);
+        double e[16];
+        if (d.kind == HUD) {
+            // the rotated top target to an upright picture: quarter turns in clip space
+            static const double R[4][16] = {
+                {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                {0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+                {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+            std::memcpy(e, R[hud_rot], sizeof e);
+        } else {
+            mat4_mul(d.kind == SKY ? sky : world, d.w, e);
+        }
+        for (int k = 0; k < 16; k++) u.eye[k] = float(e[k]);
+        u.opts[0] = d.fog ? 1.0f : 0.0f;
+        SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
+        SDL_PushGPUFragmentUniformData(cmd, 0, &d.fu, sizeof d.fu);
+        SDL_DrawGPUPrimitives(pass, d.count, 1, d.vbuf ? d.first : d.first, 0);
+        stats.drawn++;
+    }
+}
+
+} // namespace vrl
+
+// ---- what src/vr_xr.cpp calls (src/vr_live.h) ----
+
+void vr_live_lock(bool lock) {
+    if (lock) vr_live_textures.lock();
+    else vr_live_textures.unlock();
+}
+
+void vr_live_enable(bool enable) {
+    if (const char *e = std::getenv("SM3DL_VR_LIVE_FILE")) vrl::live_file = e;
+    vrl::init_headset();
+    vrl::on = enable;
+    LOG("vr: live table replay %s", enable ? "on" : "off");
+}
+
+SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth) {
+    return depth ? make_texture(w, h, depth_format, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)
+                 : make_texture(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+}
+
+// once per eye frame, on the headset thread: take the newest frame, upload what's new
+VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
+    VrLiveInfo info;
+    {
+        std::lock_guard lk(vrl::frame_lock);
+        vrl::eye_frame = vrl::latest;
+    }
+    info.published = vrl::published.load();
+    info.top_frames = vrl::top_frames.load();
+    vrl::stats.frames++;
+    if (!vrl::eye_frame) return info;
+    vrl::Frame &f = *vrl::eye_frame;
+    if (!f.uploaded) {
+        f.uploaded = true;
+        vrl::stats.new_frames++;
+        const uint32_t bytes = uint32_t(f.verts.size() * sizeof(GpuVertex));
+        if (bytes) {
+            {
+                std::lock_guard lk(vrl::vbuf_lock);
+                for (size_t i = 0; i < vrl::vbuf_free.size(); i++)
+                    if (vrl::vbuf_free[i].second >= bytes) {
+                        f.vbuf = vrl::vbuf_free[i].first, f.vbuf_bytes = vrl::vbuf_free[i].second;
+                        vrl::vbuf_free.erase(vrl::vbuf_free.begin() + long(i));
+                        break;
+                    }
+                // keep the pool small: drop the ones too small to be useful
+                while (vrl::vbuf_free.size() > 3) {
+                    SDL_ReleaseGPUBuffer(dev, vrl::vbuf_free.front().first);
+                    vrl::vbuf_free.erase(vrl::vbuf_free.begin());
+                }
+            }
+            if (!f.vbuf) {
+                f.vbuf_bytes = bytes + bytes / 4;
+                SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, f.vbuf_bytes, 0};
+                f.vbuf = SDL_CreateGPUBuffer(dev, &bi);
+            }
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes, 0};
+            SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(dev, &tbi);
+            if (f.vbuf && tb) {
+                std::memcpy(SDL_MapGPUTransferBuffer(dev, tb, false), f.verts.data(), bytes);
+                SDL_UnmapGPUTransferBuffer(dev, tb);
+                SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
+                SDL_GPUTransferBufferLocation from{tb, 0};
+                SDL_GPUBufferRegion to{f.vbuf, 0, bytes};
+                SDL_UploadToGPUBuffer(copy, &from, &to, false);
+                SDL_EndGPUCopyPass(copy);
+                vrl::stats.upload_bytes += bytes;
+            }
+            if (tb) SDL_ReleaseGPUTransferBuffer(dev, tb);
+            f.verts.clear();
+            f.verts.shrink_to_fit();
+        }
+    }
+    // pipelines, once per eye frame (both eyes use the same)
+    vrl::eye_pipes.assign(f.draws.size(), nullptr);
+    for (size_t i = 0; i < f.draws.size(); i++) vrl::eye_pipes[i] = vrl::eye_pipeline(f.draws[i].key, f.draws[i].cull);
+    // the HUD picture: the frame's 2D draws, upright, on a clear background
+    if (f.hud && f.tw && f.th && vrl::hud_serial != f.serial) {
+        vrl::hud_serial = f.serial;
+        const bool turn = vrl::hud_rot & 1;
+        const uint32_t w = turn ? f.th : f.tw, h = turn ? f.tw : f.th;
+        if (w != vrl::hud_w || h != vrl::hud_h) {
+            if (vrl::hud_tex) SDL_ReleaseGPUTexture(dev, vrl::hud_tex);
+            if (vrl::hud_depth) SDL_ReleaseGPUTexture(dev, vrl::hud_depth);
+            vrl::hud_tex = vr_live_make_target(w, h, false);
+            vrl::hud_depth = vr_live_make_target(w, h, true);
+            vrl::hud_w = w, vrl::hud_h = h;
+        }
+        SDL_GPUColorTargetInfo ct{};
+        ct.texture = vrl::hud_tex, ct.clear_color = {0, 0, 0, 0};
+        ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPUDepthStencilTargetInfo dt{};
+        dt.texture = vrl::hud_depth, dt.clear_depth = 1, dt.clear_stencil = 0;
+        dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+        dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
+        vrl::draw_list(pass, cmd, f, 1 << vrl::HUD, nullptr, nullptr, w, h);
+        SDL_EndGPURenderPass(pass);
+    }
+    info.valid = true;
+    info.serial = f.serial;
+    info.world = f.world, info.sky = f.sky, info.hud = f.hud, info.cached = f.cached;
+    info.have_camera = f.have_camera;
+    std::memcpy(info.pau, f.pau, sizeof info.pau);
+    std::memcpy(info.clear, f.clear, sizeof info.clear);
+    info.hud_tex = f.hud ? vrl::hud_tex : nullptr;
+    info.hud_w = vrl::hud_w, info.hud_h = vrl::hud_h;
+    return info;
+}
+
+// one eye: the table (world and sky through E) when `world` is set, then the panels
+void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
+                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels) {
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = color, ct.clear_color = {clear[0], clear[1], clear[2], 1};
+    ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
+    ct.cycle = false;
+    SDL_GPUDepthStencilTargetInfo dt{};
+    dt.texture = depth, dt.clear_depth = 1, dt.clear_stencil = 0;
+    dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+    dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    dt.cycle = true;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
+    if (world && vrl::eye_frame)
+        vrl::draw_list(pass, cmd, *vrl::eye_frame, (1 << vrl::WORLD) | (1 << vrl::SKY), world, sky, w, h);
+    if (vrl::panel_pipe && npanels) {
+        SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
+        SDL_SetGPUViewport(pass, &vp);
+        SDL_BindGPUGraphicsPipeline(pass, vrl::panel_pipe);
+        for (int i = 0; i < npanels; i++) {
+            const VrPanel &p = panels[i];
+            if (!p.tex) continue;
+            struct {
+                float mvp[16];
+                float uv[4];
+            } vu;
+            std::memcpy(vu.mvp, p.mvp, sizeof vu.mvp);
+            std::memcpy(vu.uv, p.uv, sizeof vu.uv);
+            float fu[4] = {p.min_alpha, p.premultiplied ? 1.0f : 0.0f, 0, 0};
+            SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
+            SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
+            SDL_GPUTextureSamplerBinding b{p.tex, linear_clamp};
+            SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+            SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+        }
+    }
+    SDL_EndGPURenderPass(pass);
+}
+
+void vr_live_end() { vrl::eye_frame.reset(); }
+
+// the latest top and lower screen images, upright (menus and anything that isn't a course)
+SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h) {
+    uint32_t a = top ? vrl::lcd_top : vrl::lcd_bottom;
+    return a ? lcd_frame(a, w, h) : nullptr;
+}
+
+std::string vr_live_stats() {
+    char s[256];
+    std::snprintf(s, sizeof s, "eye_draws=%llu waiting=%llu new_frames=%llu upload=%.1fMB pipelines=%llu (%.0f ms each)",
+                  (unsigned long long)vrl::stats.drawn, (unsigned long long)vrl::stats.waiting,
+                  (unsigned long long)vrl::stats.new_frames, vrl::stats.upload_bytes / 1e6,
+                  (unsigned long long)vrl::pl_built.load(), vrl::pl_built ? vrl::pl_build_ms / double(vrl::pl_built) : 0.0);
+    vrl::stats = {};
+    return s;
+}

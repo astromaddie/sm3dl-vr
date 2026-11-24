@@ -27,6 +27,7 @@ struct VSOut {
 [[vk::binding(0, 1)]] cbuffer Vert {
     float4 depth;     // x: scale, y: offset
     row_major float4x4 eye; // E, then the viewport refit the runtime applies
+    float4 opts;      // x: 1 = fog from the source depth (headset eyes; see wdepth below)
 };
 
 VSOut main(VSIn v) {
@@ -40,6 +41,10 @@ VSOut main(VSIn v) {
     o.tc2w = v.tc2w;
     o.quat = v.quat;
     o.view = v.view;
-    o.wdepth = z;
+    // The PICA fog reads depth. In a headset eye that depth is the eye's own, so the eye draws
+    // set the W-buffer flag (which only steers fog in shaders that don't write depth) and get the
+    // game's own depth here instead: what the fog would have seen from the game's camera.
+    float zs = v.pos.z * depth.x + depth.y * v.pos.w;
+    o.wdepth = opts.x > 0.5 ? (v.pos.w != 0 ? zs / v.pos.w : 0) : z;
     return o;
 }

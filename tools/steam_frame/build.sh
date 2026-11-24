@@ -4,6 +4,7 @@
 # package directory.
 #
 #   tools/steam_frame/build.sh [--cartridge ROM.3ds] [work-dir]
+#   SM3DL_FRAME_VR=1 tools/steam_frame/build.sh [work-dir]   the VR build (OpenXR), packaged as SM3DLFrameVR
 #
 # The host side (Rust tools, ROM extraction, recompiling the ARM code, the
 # system font and Mii archive) runs the same way as build.sh does on x86_64
@@ -63,20 +64,52 @@ qemu="${SM3DL_QEMU:-$(command -v qemu-aarch64-static || true)}"
 emulator=()
 [[ -n "$qemu" ]] && emulator=("-DCMAKE_CROSSCOMPILING_EMULATOR=$qemu;-L;$sysroot")
 
+# The VR build: OpenXR's loader, static, so the package carries no loader .so of its own.
+vr="${SM3DL_FRAME_VR:-0}"
+openxr_url="https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.63.tar.gz"
+openxr_sha="5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f"
+vr_args=()
+pins=(--pin "sysroot=$sysroot_sha")
+title=SM3DLFrame
+build="$work/build"
+if [[ "$vr" == 1 ]]; then
+    title=SM3DLFrameVR
+    build="$work/build-vr"
+    if [[ ! -f "$work/openxr/lib/libopenxr_loader.a" ]]; then
+        if [[ ! -f "$cache/OpenXR-SDK-release-1.1.63.tar.gz" ]]; then
+            curl --fail --location --retry 3 --output "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$openxr_url"
+            mv -- "$cache/OpenXR-SDK-release-1.1.63.tar.gz.part" "$cache/OpenXR-SDK-release-1.1.63.tar.gz"
+        fi
+        echo "$openxr_sha  $cache/OpenXR-SDK-release-1.1.63.tar.gz" | sha256sum --check --quiet ||
+            { echo "SHA-256 mismatch: OpenXR SDK" >&2; exit 2; }
+        rm -rf -- "$work/openxr-src" "$work/openxr-build"
+        mkdir -p -- "$work/openxr-src"
+        tar -xzf "$cache/OpenXR-SDK-release-1.1.63.tar.gz" -C "$work/openxr-src" --strip-components=1
+        cmake -S "$work/openxr-src" -B "$work/openxr-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_TOOLCHAIN_FILE=$src/cmake/toolchains/linux-arm64-steamrt-sniper.cmake" \
+            "-DSM3DL_STEAMRT_SYSROOT=$sysroot" -DDYNAMIC_LOADER=OFF -DBUILD_TESTS=OFF -DBUILD_API_LAYERS=OFF \
+            -DBUILD_WITH_WAYLAND_HEADERS=OFF -DBUILD_WITH_XCB_HEADERS=OFF \
+            "-DCMAKE_INSTALL_PREFIX=$work/openxr" -DCMAKE_INSTALL_LIBDIR=lib
+        cmake --build "$work/openxr-build" --parallel "$jobs"
+        cmake --install "$work/openxr-build"
+    fi
+    vr_args=(-DSM3DL_VR=ON "-DOpenXR_DIR=$work/openxr/lib/cmake/openxr")
+    pins+=(--pin "openxr-sdk-1.1.63=$openxr_sha")
+fi
+
 # SDL: X11 only. The Frame's session is X11 (gamescope's Xwayland), and the
 # host's wayland-scanner writes protocol code newer than sniper's libwayland.
-build="$work/build"
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSM3DL_FAST_BUILD=OFF \
     "-DCMAKE_TOOLCHAIN_FILE=$src/cmake/toolchains/linux-arm64-steamrt-sniper.cmake" \
     "-DSM3DL_STEAMRT_SYSROOT=$sysroot" "-DOPENSSL_ROOT_DIR=$sysroot/usr" \
-    -DSDL_WAYLAND=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF "${emulator[@]}"
+    -DSDL_WAYLAND=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF "${vr_args[@]}" "${emulator[@]}"
 cmake --build "$build" --parallel "$jobs"
 if [[ -n "$qemu" ]]; then
     # Under qemu the startup check is slow; the rest take a second each.
     ctest --test-dir "$build" --output-on-failure --no-tests=error --timeout 900
 fi
 
-package="$work/package/SM3DLFrame"
+package="$work/package/$title"
 rm -rf -- "$package"
 mkdir -p -- "$package/licenses"
 cp -- "$build/SuperMario3DLandRecompiled" "$package/"
@@ -87,6 +120,7 @@ bash -n "$package/LAUNCH-STEAM-FRAME.sh"
 cp -- "$src/LICENSE" "$package/licenses/Clockwork.txt"
 cp -- "$src/licenses/CityHash.txt" "$package/licenses/CityHash.txt"
 cp -- "$src/build/upstream/SDL3-3.4.0-linux/LICENSE.txt" "$package/licenses/SDL.txt"
+[[ "$vr" == 1 ]] && cp -- "$work/openxr-src/LICENSE" "$package/licenses/OpenXR-SDK.txt"
 cp -- "$src/build/upstream/citra_system_archives-f470e0c9d341db73b8a24880295d2eab4cd81660/license.txt" \
     "$package/licenses/SystemArchives.txt"
 openssl_license=$(find "$sysroot/usr/share/doc" -maxdepth 2 -path '*libssl*' -name copyright | head -1)
@@ -95,5 +129,5 @@ openssl_license=$(find "$sysroot/usr/share/doc" -maxdepth 2 -path '*libssl*' -na
 python3 "$src/tools/steam_frame/validate_elf.py" --sysroot "$sysroot" --output "$work/ELF-CHECK.json" \
     "SuperMario3DLandRecompiled=$package/SuperMario3DLandRecompiled"
 python3 "$src/tools/steam_frame/write_metadata.py" --source "$src" --package "$package" \
-    --pin "sysroot=$sysroot_sha"
+    "${pins[@]}"
 echo "Package: $package"

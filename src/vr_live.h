@@ -1,0 +1,48 @@
+// The live table replay (src/vr_live_gpu.inc, inside gpu.cpp) as the OpenXR host (src/vr_xr.cpp)
+// sees it. Everything here runs on the headset thread unless it says otherwise.
+#pragma once
+
+#include <SDL3/SDL_gpu.h>
+#include <cstdint>
+#include <string>
+
+namespace pica::gpu {
+
+struct VrLiveInfo {
+    bool valid = false;           // a frame was there to draw
+    uint64_t serial = 0, published = 0, top_frames = 0;
+    int world = 0, sky = 0, hud = 0, cached = 0; // its draws by kind (cached: frozen actors)
+    bool have_camera = false;
+    float pau[9] = {};            // the game camera's position, target and up for that frame
+    float clear[4] = {};          // the top screen's clear colour
+    SDL_GPUTexture *hud_tex = nullptr; // the frame's 2D draws, upright, transparent elsewhere
+    uint32_t hud_w = 0, hud_h = 0;
+};
+
+struct VrPanel {
+    SDL_GPUTexture *tex = nullptr;
+    float mvp[16] = {};    // row-major: the unit quad (x, y in [-0.5, 0.5], z 0) to eye clip space
+    float uv[4] = {0, 0, 1, 1};
+    float min_alpha = 1;   // at least this opaque (a dark backing behind a HUD)
+    bool premultiplied = true;
+};
+
+// any thread: start (or stop) keeping each top-screen frame for the eyes
+void vr_live_enable(bool enable);
+// a colour (RGBA8, also sampled) or depth target on the game's device
+SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth);
+// held from vr_live_begin to the submit: the game doesn't drop textures meanwhile
+void vr_live_lock(bool lock);
+// once per eye frame: takes the newest frame, uploads it if new, builds the HUD picture
+VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
+// one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and
+// camera-centred directions to eye clip
+void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
+                 const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels);
+void vr_live_end();
+// the newest top or lower screen image, upright; null before the first
+SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h);
+// counters since the last call, for the [vr-perf] line
+std::string vr_live_stats();
+
+} // namespace pica::gpu
