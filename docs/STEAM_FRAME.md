@@ -205,10 +205,54 @@ Standing at the start of 1-1 the final build holds 29.9 logic updates at 59.2 to
 
 Guest frames move a few per second between runs of the same build, so the spinning-lanes row being below the one above it is mostly that. Command lists plus the list-end flush went from about 905 ms a second to about 760, and draw setup plus fork and join from about 530 to 125. The guest still doesn't hold 60 frames running right, because the list-end flush now waits on the GPU: 9 to 12 fence waits a second at about 12 ms each, on a fence 64 submissions old. `SDL_QueryGPUFence` says it hasn't signalled, so the GPU really is that far behind at those moments. Before the change the same wait was 10 ms a second. My guess is the 7,000 table uploads a second (51 KB each, with their barriers) now sit in a few big command buffers, but I haven't measured GPU time yet.
 
+## Speed path: the GPU (2026-11-24)
+
+SDL_GPU has no timestamp queries, but Turnip has Mesa's u_trace: `MESA_GPU_TRACES=print_json MESA_GPU_TRACEFILE=<file>` in `diag.env` writes GPU start and end times for every command buffer, render pass, tile and copy, read back when each submission retires, so nothing waits. With it on, the game ran at the same speed as without. I cut the 30 s running stretch out of the file by byte offset and summed the events.
+
+What the GPU was doing in 1-1, running right, on 19d3893:
+
+| GPU work | ms per s | count per s | each |
+|---|---|---|---|
+| Busy (union of command buffers) | 996 | 766 command buffers | |
+| 240x400 render passes (the top screen) | 906 | 696 | 1.3 ms average |
+| of those, passes over 2 ms | 804 | 124 | 6.9 ms median |
+| Vertex copies (`copy_buffer`) | 34 | 283 | 121 us |
+| Table uploads (`copy_buffer_to_image`, R32G32) | 34 | 7,037 | 4.8 us |
+| Binning | 28 | 186 | |
+| Presentation (765x918) | 2 | 15 | |
+
+The GPU clock sat at 903 MHz, its top step (devfreq `trans_stat`). So the GPU was the cap, standing as well as running (995 ms a second standing too), and the list-end fence waits were the command thread catching up with it. Uploads and barriers were under a tenth of it. Nearly all of it was the main passes, around 17 ms of GPU per guest frame for a 240x400 target.
+
+To find out what in those passes, a diagnostic build swapped the fragment shader at run time (a mode file the game polled twice a second, with a run of empty 8x8 passes as a marker in the trace), standing at the start of 1-1:
+
+- A shader that only outputs the vertex colour: 157 ms a second. So about 85% of GPU time is the PICA fragment shader (`pica.frag`, one shader for every draw: 2,844 Adreno instructions, 16 registers, no spills, 12 waves).
+- The shader without lighting for unlit draws, and versions with the TEV stage count fixed at compile time (lit and unlit): no change. The instruction count wasn't what costs.
+- The shader without its alpha test `discard`, for draws with the alpha test off: 995 down to about 850. A shader that can discard makes Adreno run the depth test after the fragment shader, so every hidden fragment of every draw was shaded in full. Without the discard the early depth test throws them away first. The discard never runs when the alpha test is off, so the picture is the same.
+
+What I changed, in `tools/frame_speed.py`:
+
+- Table textures by content. When the game writes a lighting table, `pica.cpp` marks it; `update_luts` gives each table's content an id (hashed, then compared in full against the stored copy), and the 24 lighting ids plus the fog id pick a cached texture. A texture is only uploaded the first time its content turns up. A cached texture never changes while a draw in the batch being built reads it: only textures no draw in this batch uses are evicted (384 at most), and the GPU runs batches in order. Rewrites of the same content don't even switch textures now. In 1-1 that's 0 uploads a second after the course loads (from about 7,000), and 4,700 to 5,500 switches.
+- One vertex buffer kept across batches and uploaded with SDL's cycling, instead of one created and released per flush. It didn't move anything I could measure (CPU upload time 35 to 42 ms a second either way, once the table uploads were gone), but it's less churn.
+- `tools/pica_variants.py` builds `src/sm3dl_pica_variants.inc`, SPIR-V of `pica.frag` without the alpha test line (and its w-buffer version), with `glslc -O` like upstream's `shaders.inc`. Draws with the alpha test off get those (`PipelineKey::opaque`). The prepare step checks the `pica.frag` hash recorded in the `.inc`, so an upstream shader change fails the build until the variants are rebuilt. My glslc is newer than upstream's, so the SPIR-V isn't byte for byte what upstream's would be; the 1-1 screenshots look the same as 8482576's. The VR replay keeps using the original shaders.
+
+1-1, running right, same route and seed, 5 s windows, all with u_trace on (19d3893 without it was 49.3 to 50.9 guest frames and 26.3 to 28.1 updates last round):
+
+| Build | Guest frames/s | Logic updates/s | Commands ms/s (CPU) | Fence ms/s (waits/s) | Upload ms/s | Table uploads/s | GPU busy ms/s |
+|---|---|---|---|---|---|---|---|
+| 19d3893 | 49.5 to 56.8 | 25.7 to 28.9 | 574 to 679 (542 to 651) | 0 to 166 (0 to 10) | 67 to 104 | 6,600 to 7,800 | 996 |
+| Table cache | 47.0 to 54.2 | 26.6 to 29.9 | 552 to 650 (527 to 622) | 0 to 193 (0 to 12) | 38 to 59 | 0 | |
+| Plus vertex buffer and no-discard shader (56b463c) | 53.8 to 58.6 | 28.9 to 29.9 | 385 to 649 (335 to 608) | 0 to 6 (0 to 1) | 22 to 42 | 0 | 848 |
+
+On its own the table cache barely moved the frame rate, because the GPU was still full. With the no-discard shader the fence waits are gone and five of six windows hold 29.9 logic updates (the other 28.9). Standing at the start of 1-1: 59.6 to 59.8 guest frames, 29.9 logic updates, command threads at 547 to 554 ms a second, GPU busy 877 ms a second.
+
+Same results: on the Frame with 56b463c, `--verify-shader-jit 100000 7` compiled 51,059 programs and compared 408,472 vertices with no differences, and `SM3DL_VERIFY_VERTEX=1` from boot through the opening, the World 1 map and into 1-1, running right, drew about 718 M vertices with no differences. The 8 ctest checks pass under qemu, and the VR-prepared `gpu.cpp` and `pica.cpp` compile for AArch64.
+
+Headroom is thin. The GPU is still about 85% busy at 30 logic updates, and the heavy passes are still 4.3 ms median (6.9 before). The 240x400 passes are 782 ms of the 848.
+
 ## What's left on the speed path
 
-- The GPU side of the list-end flush: measure GPU time per batch, then cache table textures by content (the game switches between a handful of materials, so most of the 7,000 uploads a second are repeats) and keep the vertex buffer between batches instead of creating one per flush. Both cut CPU upload time (66 to 86 ms a second) as well.
-- Assembly and triangle setup, 80 to 86 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws.
+- The GPU, first. The VR build draws more on the GPU, and there's only about 15% left. The fragment shader is about 85% of it, the floor about 157 ms a second. Draws with the alpha test on still shade their hidden fragments. The bigger fix is shaders specialised per draw configuration (lighting setup, table use, TEV sources), like other 3DS renderers do, which with SDL_GPU means compiling SPIR-V at run time or precompiling the configurations the game actually uses. I'd look at the lit draws first: dropping lighting from unlit draws and fixing the stage count did nothing, which points at the lighting loop, but I haven't measured that directly.
+- Assembly and triangle setup, 84 to 94 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws. This and the next one only matter once the GPU has room.
 - The 2,300 to 2,900 interpreted draws a second on one command thread: find which flow construct they use.
 - If that still falls short with the VR build's extra work, render 30 guest frames a second on the Frame and let the VR side interpolate.
 
