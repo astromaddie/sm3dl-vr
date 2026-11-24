@@ -980,7 +980,7 @@ void submit_commands(SDL_GPUCommandBuffer *cmd) {
         "    tri_ids.push_back(tri);",
         "    if (interp_on) tri_ids.push_back(tri);",
     )
-    source = source.replace("#include <cmath>", "#include <cmath>\n#include <immintrin.h>")
+    source = source.replace("#include <cmath>", "#include <cmath>\n#include \"sm3dl_simd.h\"")
     source = source.replace(
         """            float x0 = v0.a[POS] / w0, y0 = v0.a[POS + 1] / w0, x1 = v1.a[POS] / w1, y1 = v1.a[POS + 1] / w1;
             float x2 = v2.a[POS] / w2, y2 = v2.a[POS + 1] / w2;""",
@@ -1744,7 +1744,7 @@ void emit_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2) {
         "        for (auto &e : cache) e.index = ~0u;",
         "        if (indexed) for (auto &e : cache) e.index = ~0u;",
     )
-    source = source.replace("#include <cmath>", "#include <cmath>\n#include <immintrin.h>")
+    source = source.replace("#include <cmath>", "#include <cmath>\n#include \"sm3dl_simd.h\"")
     source = source.replace(
         "    for (int c = 0; c < 4; c++) v.a[COLOR + c] = std::fmin(std::fabs(v.a[COLOR + c]), 1.0f);",
         """    const __m128 color = _mm_loadu_ps(v.a + COLOR);

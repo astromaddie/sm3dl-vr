@@ -96,8 +96,69 @@ WSLg has no SDL_GPU backend, so real-GPU runs happen on Windows. This PC has an 
 - `tools/vr_wide.sh` (milestone 2) uses the same route from a seed, but waits for the World 1 map camera to show up in the log instead of counting presses through the opening, and checks that 1-1's camera appeared before going on. All 7 of my runs with it on 2026-11-24 got into 1-1. It makes the game dir absolute so its cleanup finds the right exe; with a relative path the game kept running after the script ended.
 - `SM3DL_FPS=1` lines and `shot` screenshots are enough to follow it. For a stuck guest, a thread dump (`kernel::dump_threads`) showed the main thread in IPC and nothing blocked.
 
-## Next steps for the Frame build
+## AArch64 cross build (2026-11-24)
 
-1. Add an `aarch64` cross toolchain file and sysroot prep (copy the Star Fox Enhanced pieces), and allow the arch in `CMakeLists.txt`.
-2. Make the shader path build without xbyak (interpreter only), and give `pica_shader_arithmetic.h` and the SSE triangle code NEON or scalar versions. Check them against x86 output with the existing `SM3DL_VERIFY_VERTEX` mode.
-3. Validate the ELF's ABI floor, then run a flat build on the Frame and measure guest fps and vertex shading time in a course before any VR work depends on it.
+`tools/steam_frame/build.sh` builds the Frame package from WSL. The host stages (Rust tools, ROM extraction, recompiling, font and Mii archive) run through `tools/build_linux.py --prepare-only` exactly as on x86_64 Linux, and only the CMake build is cross-compiled: clang-18 and lld with `cmake/toolchains/linux-arm64-steamrt-sniper.cmake` against the sniper ARM64 SDK sysroot (snapshot `3.0.20260415.224995`, pinned by SHA-256, the same one the Gridrunner port uses). SDL 3.4.0 is static with Wayland off, and libcrypto comes from sniper's static `libcrypto.a`, because SLR4 has no `libcrypto.so.1.1`.
+
+```bash
+# same environment as the x86_64 build above (Rust, sysdeps), the first time:
+bash tools/steam_frame/build.sh --cartridge "<rom>.3ds" ~/build/sm3dl-frame
+# later builds reuse generated/ and extracted/:
+SM3DL_QEMU=<path>/qemu-aarch64-static bash tools/steam_frame/build.sh ~/build/sm3dl-frame
+```
+
+With `qemu-aarch64-static` (from `apt download qemu-user-static` plus `dpkg -x`, no sudo needed) the 7 ctest checks run on the AArch64 binary under qemu, and they all pass. The ELF check:
+
+```
+SuperMario3DLandRecompiled: AArch64, interp /lib/ld-linux-aarch64.so.1, GLIBC 2.30, GLIBCXX 3.4.26,
+NEEDED libm.so.6 libpthread.so.0 libdl.so.2 libstdc++.so.6 libgcc_s.so.1 libc.so.6 ld-linux-aarch64.so.1: ok
+```
+
+The package (`<work>/package/SM3DLFrame`) holds the binary, the launcher, licences and the game files made from your ROM (`SM3DL-EUR.cxi`, `shared-font.bcfnt`, `mii.romfs`). It's for your own device only and never goes in the repo. The launcher keeps saves and settings in `$XDG_DATA_HOME/SM3DLFrame/userdata` and the log in `.../SM3DLFrame/logs/run.log`, and writes `language=1` on first run.
+
+How the x86-only pieces went:
+
+- Host checks: `CMakeLists.txt` takes `aarch64` Linux. `build_linux.py` still needs an x86_64 host, since it runs the Rust tools.
+- The xbyak JIT: `src/pica_shader_jit.cpp` only builds its emitter on x86-64. On AArch64 `find_compiled_shader` returns null and every vertex goes through the interpreter.
+- SSE: `src/sm3dl_simd.h` is `<immintrin.h>` on x86 and NEON versions of the 25 intrinsics the runtime uses on AArch64. `pica_shader_arithmetic.h` and the `prepare_runtime.py` edits (triangle path, colour clamp, coherent midpoint) include it instead.
+- Same results: `tools/steam_frame/simd_check.cpp` runs 200,000 random shader instructions (every opcode, random swizzles, NaNs, infinities, denormals) and the helper ops, built for both and hashed. Every value matches except the sign and payload of a NaN made from non-NaN inputs (x86 gives `0xFFC00000`, ARM `0x7FC00000`; NaN-ness itself always matches). The first runs found three real differences, now fixed: MOVA of an out-of-range float (FCVTZS saturates, CVTTSS2SI gives `INT32_MIN`), and LLVM turning MINPS/MAXPS-style selects and LIT's `fmax` into FMINNM/FMAXNM, which quiet a signalling NaN that x86 passes through. The whole build also uses `-ffp-contract=off` (x86 never fuses `a*b+c`) and `-fsigned-char`.
+- GCC 10's libstdc++ (sniper) has no `std::bit_cast` and no atomic `wait`/`notify`: `src/sniper_compat.h` is force-included for the first, and `src/sm3dl_atomic_wait.h` gives the vertex workers a short spin and a futex.
+
+The x86_64 Linux build from the same tree still builds and passes its 7 tests.
+
+## On the Frame (2026-11-24)
+
+`tools/steam_frame/frame.sh` does the device side with the shared booking: `install PACKAGE` (rsync to `~/devkit-game/SM3DLFrame`, a devkit Steam shortcut on `SteamLinuxRuntime_4-arm64`, a hash check of the installed copy), then `claim`, `start [seed]`, `cmd` and `sample`, `stop` and `release` for a run. `start` launches through Steam with a one-shot `diag.env` that points the game at a test save in `~/.local/share/SM3DLFrame/test` (never the real userdata), turns on `SM3DL_CONTROL` and `SM3DL_FPS`, and wraps the game in `timeout` so it stops on its own.
+
+What I saw:
+
+- Page size on the Frame is 4096, so the guest memory layout carries over as is.
+- It runs as a flat window under gamescope. SDL_GPU comes up on Vulkan: `gpu: Turnip Adreno (TM) 750 (turnip Mesa driver 26.99.99)`, `window: gpu renderer, 1.91x scale, 119.93 Hz`. Shaders and presentation were fine, and the screenshots from the game's own `shot` command show the title, the file select, the opening, the World 1 map and 1-1 drawn correctly.
+- One gotcha: the seed save came from Windows with CRLF lines, and the settings parser then reads every switch as off, so the first launch used the software renderer. `frame.sh start` strips the CRs now.
+- Input: below 30 Hz logic, 1-frame taps get missed. 6-frame holds work. Route from `seed-w1`: A at the title, Start on the controls screen, A on file A, about eight A presses through the opening, then Right and A into 1-1.
+
+Speed, from `SM3DL_FPS` lines (5 s windows) and `perf`:
+
+| Scene | Guest frames/s | Logic updates/s | Command thread ms per s | Vertex shading ms per s | Vertices/s |
+|---|---|---|---|---|---|
+| Title attract scene | 34 to 38 | 17 to 19 | 918 | 660 | 3.9 M |
+| File select | 59 | 29.9 | 620 to 670 | 460 to 500 | 2.6 M |
+| 1-1, running right | 24.7 to 25.1 | 12.4 to 12.6 | 935 | 670 to 678 | 4.8 M |
+
+So the flat game doesn't hold 30 Hz logic in a course on the Frame yet: 1-1 runs at about 12.5 logic updates and 25 guest frames a second, which is 40% speed. The GPU isn't the problem (raster 11 ms a second, presentation steady at 59.8/s).
+
+Where the time goes in 1-1 (`perf record -g`, 10 s, 8,738 samples):
+
+- `pica::run_shader`, the vertex shader interpreter, is 74% of all samples. Draw setup and vertex fetch (`draw(bool)` and its lambda, `shade_mapped`) are another 6%, `gpu::triangle` and `begin_draw` about 3.5%, and the recompiled game code itself is under 2%.
+- About 193k vertices are shaded per guest frame, and the command thread spends 675 ms of every second waiting on shading plus 230 ms on draw setup.
+- The process only uses about 1.7 cores of the five Steam gives it (cpu3-7). `top -H` shows two threads at about 41% and the other vertex workers at 13 to 29%. Draws under 384 vertices run on the command thread alone, and the rest fork and join per draw.
+
+## What an AArch64 speed path needs
+
+To reach 30 Hz logic with the 60 fps patch on, the command thread has to do the same work in about 40% of the time (from 935 ms a second at 25 frames to about 15 ms a frame at 60).
+
+1. An AArch64 vertex JIT. The x86 one is about 500 lines of xbyak on top of `pica_shader_flow.h`, which already does the arch-neutral part (uniform branches resolved per draw state, the specialised instruction stream). An AArch64 back end can reuse that and emit NEON with oaknut (header-only, MIT) or a small hand emitter. Every SSE op it uses has a direct NEON equivalent, and the MIN/MAX, MOVA and NaN rules above apply. It needs `__builtin___clear_cache` after writing code, and the existing `SM3DL_VERIFY_VERTEX` mode checks it against the interpreter bit for bit. Interpreter to JIT is the 74% part.
+2. Better use of the cores. Only 1.7 of 5 are busy. Shading smaller draws in parallel, or overlapping draw setup for the next draw with shading of the current one, attacks the same critical path from the other side.
+3. If both fall short, render the game at 30 guest frames a second on the Frame (logic is 30 Hz anyway) and let the VR side interpolate, which halves the shading work.
+
+I don't think a NEON-tuned interpreter alone closes a 2.5x gap, since `run_shader` already does its arithmetic in NEON. I haven't split its time between decode, dispatch and maths yet (`perf annotate` on `run_shader` would).

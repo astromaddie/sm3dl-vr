@@ -2,8 +2,10 @@
 
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
-#include <immintrin.h>
+#include <cstdint>
+#include "sm3dl_simd.h"
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -27,7 +29,7 @@ constexpr auto shader_swizzles() {
 
 constexpr auto SWIZZLE_BYTES = shader_swizzles();
 
-#ifndef _MSC_VER
+#if SM3DL_SIMD_X86 && !defined(_MSC_VER)
 __attribute__((target("ssse3")))
 #endif
 inline __m128 shuffle_operand(const Vec4 &v, uint32_t selector) {
@@ -68,6 +70,26 @@ inline void shader_store(Vec4 &dst, __m128 value, uint32_t mask) {
     _mm_storeu_ps(dst.v, value);
 }
 
+// MOVA truncates like CVTTSS2SI: out of range and NaN give INT32_MIN. A plain
+// cast does that on x86, but AArch64's FCVTZS saturates (and NaN gives 0).
+inline int32_t shader_address(float x) {
+#if SM3DL_SIMD_X86
+    return int32_t(x);
+#else
+    return x >= -2147483648.0f && x < 2147483648.0f ? int32_t(x) : INT32_MIN;
+#endif
+}
+
+// fmax with a constant bound. x86 returns the bound for any NaN; AArch64's
+// FMAXNM quiets a signalling NaN and returns it, so treat every NaN alike.
+inline float shader_fmax(float x, float bound) {
+#if SM3DL_SIMD_X86
+    return std::fmax(x, bound);
+#else
+    return x != x ? bound : std::fmax(x, bound);
+#endif
+}
+
 inline bool compare(float a, float b, uint32_t op) {
     switch (op) {
     case 0: return a == b;
@@ -83,7 +105,9 @@ inline bool compare(float a, float b, uint32_t op) {
 void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const in[16], Vec4 out[16],
                     Vec4 tmp[16], int32_t addr[4], bool cond[2]) {
     static const bool ssse3 = [] {
-#ifdef _MSC_VER
+#if !SM3DL_SIMD_X86
+        return true; // TBL does PSHUFB's job
+#elif defined(_MSC_VER)
         int cpu[4];
         __cpuid(cpu, 1);
         return (cpu[2] & (1 << 9)) != 0;
@@ -116,7 +140,8 @@ void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const 
         break;
     case 0x07: {
         const float x = shader_lane<0>(a), y = shader_lane<1>(a), w = shader_lane<3>(a);
-        r = _mm_setr_ps(std::fmax(x, 0.0f), std::fmin(std::fmax(y, -127.9961f), 127.9961f), 0.0f, std::fmax(w, 0.0f));
+        r = _mm_setr_ps(shader_fmax(x, 0.0f), std::fmin(shader_fmax(y, -127.9961f), 127.9961f), 0.0f,
+                        shader_fmax(w, 0.0f));
         cond[0] = x >= 0.0f;
         cond[1] = w >= 0.0f;
         break;
@@ -132,8 +157,8 @@ void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const 
         r = _mm_set1_ps(1.0f / std::sqrt(shader_lane<0>(a)));
         break;
     case 0x12:
-        if (mask & 8) addr[1] = int32_t(shader_lane<0>(a));
-        if (mask & 4) addr[2] = int32_t(shader_lane<1>(a));
+        if (mask & 8) addr[1] = shader_address(shader_lane<0>(a));
+        if (mask & 4) addr[2] = shader_address(shader_lane<1>(a));
         return;
     case 0x13:
         r = a;
