@@ -13,9 +13,12 @@
 #include "pica_shader_jit.h"
 #include "pica_shader_decode.h"
 #include "pica_shader_flow.h"
+#include "log.h"
 
 #include <array>
+#include <chrono>
 #include <compare>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -682,21 +685,97 @@ std::unique_ptr<CodeBlock> build(const ShaderSetup &shader, uint32_t entry, bool
 
 } // namespace
 
+// With SM3DL_FPS, a line every 5 s: draws that used compiled code or fell back
+// to the interpreter, and the programs compiled and the time it took.
+struct JitStats {
+    bool enabled = std::getenv("SM3DL_FPS") != nullptr;
+    uint64_t compiled_draws = 0, interpreted_draws = 0, compiles = 0, declined = 0, revisions = 0;
+    std::chrono::steady_clock::duration compiling{};
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+
+    void count(bool compiled) {
+        (compiled ? compiled_draws : interpreted_draws)++;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since < std::chrono::seconds(5)) return;
+        const double seconds = std::chrono::duration<double>(now - since).count();
+        LOG("jit: per second %.0f draws compiled, %.0f interpreted, %.1f programs compiled (%.1f declined) "
+            "in %.2f ms, %.1f shader revisions",
+            compiled_draws / seconds, interpreted_draws / seconds, compiles / seconds, declined / seconds,
+            std::chrono::duration<double, std::milli>(compiling).count() / seconds, revisions / seconds);
+        *this = JitStats{};
+    }
+};
+
+// The game rewrites the shader code between draws hundreds of times a second,
+// mostly switching between the same few programs. So the cache is keyed by the
+// program's contents (code and swizzle words, compared in full), and a revision
+// change only costs a hash and a compare.
+struct Program {
+    std::array<uint32_t, 4096> code;
+    std::array<uint32_t, 128> swizzle;
+    std::unordered_map<ShaderKey, std::unique_ptr<CodeBlock>, ShaderKeyHash> compiled;
+
+    bool same(const ShaderSetup &shader) const {
+        return std::memcmp(code.data(), shader.code, sizeof shader.code) == 0 &&
+               std::memcmp(swizzle.data(), shader.swizzle, sizeof shader.swizzle) == 0;
+    }
+};
+
+uint64_t program_hash(const ShaderSetup &shader) {
+    uint64_t hash = 0x9e3779b97f4a7c15ull;
+    auto mix = [&](const uint32_t *words, size_t count) {
+        for (size_t i = 0; i + 1 < count; i += 2) {
+            uint64_t pair;
+            std::memcpy(&pair, words + i, 8);
+            hash = (hash ^ pair) * 0xff51afd7ed558ccdull;
+            hash ^= hash >> 32;
+        }
+    };
+    mix(shader.code, 4096);
+    mix(shader.swizzle, 128);
+    return hash;
+}
+
 CompiledVertex find_compiled_shader(const ShaderSetup &shader, uint32_t entry, uint64_t revision) {
+    static thread_local JitStats stats;
+    const auto result = [&](CompiledVertex code) {
+        if (stats.enabled) stats.count(code != nullptr);
+        return code;
+    };
     static thread_local uint64_t last_revision = 0;
-    static thread_local std::unordered_map<ShaderKey, std::unique_ptr<CodeBlock>, ShaderKeyHash> cache;
-    if (revision != last_revision) {
-        cache.clear();
+    static thread_local Program *program = nullptr;
+    static thread_local std::unordered_multimap<uint64_t, std::unique_ptr<Program>> programs;
+    if (revision != last_revision || !program) {
         last_revision = revision;
+        ++stats.revisions;
+        const uint64_t hash = program_hash(shader);
+        program = nullptr;
+        for (auto [it, end] = programs.equal_range(hash); it != end; ++it) {
+            if (it->second->same(shader)) {
+                program = it->second.get();
+                break;
+            }
+        }
+        if (!program) {
+            if (programs.size() >= 64) programs.clear();
+            auto added = std::make_unique<Program>();
+            std::memcpy(added->code.data(), shader.code, sizeof shader.code);
+            std::memcpy(added->swizzle.data(), shader.swizzle, sizeof shader.swizzle);
+            program = programs.emplace(hash, std::move(added))->second.get();
+        }
     }
     ShaderKey key{entry, shader.b, {}};
     std::memcpy(key.integers.data(), shader.i, sizeof(shader.i));
-    if (auto it = cache.find(key); it != cache.end()) return it->second ? it->second->entry() : nullptr;
-    if (cache.size() >= 128) cache.clear();
+    auto &cache = program->compiled;
+    if (auto it = cache.find(key); it != cache.end()) return result(it->second ? it->second->entry() : nullptr);
+    if (cache.size() >= 64) cache.clear();
     auto &compiled = cache[key];
+    const auto start = std::chrono::steady_clock::now();
     compiled = build(shader, entry, false);
     if (!compiled) compiled = build(shader, entry, true);
-    return compiled ? compiled->entry() : nullptr;
+    stats.compiling += std::chrono::steady_clock::now() - start;
+    ++(compiled ? stats.compiles : stats.declined);
+    return result(compiled ? compiled->entry() : nullptr);
 }
 
 } // namespace pica
