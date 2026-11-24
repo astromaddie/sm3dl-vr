@@ -233,7 +233,7 @@ What I changed, in `tools/frame_speed.py`:
 
 - Table textures by content. When the game writes a lighting table, `pica.cpp` marks it; `update_luts` gives each table's content an id (hashed, then compared in full against the stored copy), and the 24 lighting ids plus the fog id pick a cached texture. A texture is only uploaded the first time its content turns up. A cached texture never changes while a draw in the batch being built reads it: only textures no draw in this batch uses are evicted (384 at most), and the GPU runs batches in order. Rewrites of the same content don't even switch textures now. In 1-1 that's 0 uploads a second after the course loads (from about 7,000), and 4,700 to 5,500 switches.
 - One vertex buffer kept across batches and uploaded with SDL's cycling, instead of one created and released per flush. It didn't move anything I could measure (CPU upload time 35 to 42 ms a second either way, once the table uploads were gone), but it's less churn.
-- `tools/pica_variants.py` builds `src/sm3dl_pica_variants.inc`, SPIR-V of `pica.frag` without the alpha test line (and its w-buffer version), with `glslc -O` like upstream's `shaders.inc`. Draws with the alpha test off get those (`PipelineKey::opaque`). The prepare step checks the `pica.frag` hash recorded in the `.inc`, so an upstream shader change fails the build until the variants are rebuilt. My glslc is newer than upstream's, so the SPIR-V isn't byte for byte what upstream's would be; the 1-1 screenshots look the same as 8482576's. The VR replay keeps using the original shaders.
+- `tools/pica_variants.py` builds `src/sm3dl_pica_variants.inc`, SPIR-V of `pica.frag` without the alpha test line (and its w-buffer version), with `glslc -O` like upstream's `shaders.inc`. Draws with the alpha test off get those (`PipelineKey::opaque`). The prepare step checks the `pica.frag` hash recorded in the `.inc`, so an upstream shader change fails the build until the variants are rebuilt. My glslc is newer than upstream's, so the SPIR-V isn't byte for byte what upstream's would be; the 1-1 screenshots look the same as 8482576's. The VR replay kept using the original shaders (it uses the variants below now).
 
 1-1, running right, same route and seed, 5 s windows, all with u_trace on (19d3893 without it was 49.3 to 50.9 guest frames and 26.3 to 28.1 updates last round):
 
@@ -249,12 +249,40 @@ Same results: on the Frame with 56b463c, `--verify-shader-jit 100000 7` compiled
 
 Headroom is thin. The GPU is still about 85% busy at 30 logic updates, and the heavy passes are still 4.3 ms median (6.9 before). The 240x400 passes are 782 ms of the 848.
 
+## Speed path: fragment shader variants (2026-11-24)
+
+The uber fragment shader was about 85% of the GPU's time. Now each draw setup gets its own shader. `tools/pica_spec.py` rewrites `pica.frag` so everything that steers it per draw is a SPIR-V specialization constant (116 of them): the TEV stage count, each stage's sources, operands, ops and shifts, the buffer bits, the alpha test, the flags, the border modes, the lighting setup and which tables it reads, and per light its number, geometric factor, two-sided and directional bits. The stage and light loops are unrolled into calls with those constants as arguments. Colours, constants, positions, scales and the alpha reference stay uniforms, so one variant serves every draw with the same setup. The arithmetic is `pica.frag`'s, in the same order.
+
+Run time, not ahead of time. SDL_GPU 3.4 takes no specialization info, but a spec constant without it takes its default value, so the runtime writes a setup's values into the defaults in a copy of the SPIR-V (`OpDecorate SpecId`, then `OpSpecConstant`) and makes a shader from that. Turnip folds the constants and drops what a variant doesn't use. Every setup the game uses gets a variant the first time it turns up, so there's no recorded list to keep complete, and the uber shader stays the fallback (a blob without its constants, a failed shader, and while a variant builds). I'd have needed a list from every course for ahead-of-time variants; this needs none. Four blobs (with and without the alpha test, each with and without the w-buffer depth write) are in `src/sm3dl_pica_spec.inc`, 270 KB of SPIR-V; the prepare step checks the `pica.frag` hash recorded there.
+
+How many: the key zeroes what a draw doesn't read (stages past the count, lighting when it's off), so draws that only differ there share one. From boot through the opening, the World 1 map and into 1-1: 160 variants on the Frame route and 175 on the Windows route (it runs further into the course), 192 pipelines with the fixed-function state. I couldn't get past 1-1 unattended, so other courses are still unseen; they'll just get their variants when they first draw.
+
+A variant pipeline takes Turnip about 95 ms to build, because the whole template goes through the compiler before the constants fold away. Built in place, the first entry into 1-1 stalled for 5.2 s (50 pipelines in one command list). So variants are built on a worker thread (SDL's Vulkan pipeline creation only shares a locked layout cache) and a draw uses the uber shader's pipeline until its variant is ready. Both give the same picture. With Mesa's shader cache off, so every variant built cold, every 5 s window in 1-1 held 29.5 to 29.9 logic updates. `SM3DL_PICA_SPEC=0` turns variants off, `=sync` builds them in place.
+
+Same picture. On this PC, the VR build drew 1-1 with variants and replayed the same captured frames with the uber shader (`SM3DL_VR_REPLAY_UBER=1`, frozen cache off so the replay is exact): 0 differing pixels at all four points (start, mid, ahead, far), at 1x (240x400) and at 3x (720x1200). On the Frame the 1-1 screenshots with and without variants look the same.
+
+1-1 on the Frame, same binary and route, `SM3DL_PICA_SPEC=0` against variants, Mesa's GPU trace, standing 10 s at the start and then 30 s running right:
+
+| Build | GPU busy standing (ms/s) | GPU busy running | 240x400 passes running (ms/s, each) | Guest frames/s running | Logic updates/s running | Command threads CPU ms/s |
+|---|---|---|---|---|---|---|
+| Uber shader | 902 | 859 | 792 (1.0 ms) | 54.6 to 59.2 | 28.7 to 29.9 | 454 to 605 |
+| Variants, built in place | 105 | 117 | 58 (0.08 ms) | 46.9 to 59.8 (one window with pipeline builds) | 24.1 to 29.9 | 223 to 647 |
+| Variants, background builds, shader cache off | 134 | 140 | 68 | 54.2 to 58.2 | 29.5 to 29.9 | 468 to 611 |
+| Variants, 3x (720x1200), background builds | 321 | 365 | 275 at 720x1200 (0.35 ms) | 53.0 to 59.8 | 29.7 to 29.9 | 523 to 610 |
+
+The uber shader at 3x didn't give a number: in that run the guest stopped at 0 frames a second right after boot (presentation kept going, GPU idle), and I didn't chase it. At 1x the variants cut the main passes by about 13x and GPU busy by about 7x. They come in under the 157 ms a second the pass-through colour shader took last round, I think because that test shader kept the discard and so the late depth test.
+
+Going from 1x to 3x (9x the pixels) took the main passes from about 1.04 to 5.0 ms per guest frame, so as a line: about 0.55 ms per frame plus 5.2 ns per pixel. The VR estimate in VR_ARCHITECTURE.md section 10 uses that.
+
+Same results: `--verify-shader-jit` under qemu (20,000 programs, 0 mismatches), the 8 ctest checks under qemu and on Windows.
+
 ## What's left on the speed path
 
-- The GPU, first. The VR build draws more on the GPU, and there's only about 15% left. The fragment shader is about 85% of it, the floor about 157 ms a second. Draws with the alpha test on still shade their hidden fragments. The bigger fix is shaders specialised per draw configuration (lighting setup, table use, TEV sources), like other 3DS renderers do, which with SDL_GPU means compiling SPIR-V at run time or precompiling the configurations the game actually uses. I'd look at the lit draws first: dropping lighting from unlit draws and fixing the stage count did nothing, which points at the lighting loop, but I haven't measured that directly.
-- Assembly and triangle setup, 84 to 94 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws. This and the next one only matter once the GPU has room.
+- The GPU has room now in the flat game (about 120 to 140 ms a second of 1,000 in 1-1). The per-eye replay is the next GPU cost (VR_ARCHITECTURE.md section 10).
+- Variant build time: 95 ms each on Turnip. Mesa's disk cache hides it after the first run; a smaller template (fewer unrolled lights) would cut it too.
+- Assembly and triangle setup, 84 to 94 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws.
 - The 2,300 to 2,900 interpreted draws a second on one command thread: find which flow construct they use.
-- If that still falls short with the VR build's extra work, render 30 guest frames a second on the Frame and let the VR side interpolate.
+- The VR replay builds its variant pipelines in place (they use their own vertex stage), so a new setup in the replay still stalls. Same worker thread when the replay runs on the Frame.
 
 ## What an AArch64 speed path needed (before the JIT)
 
