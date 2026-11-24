@@ -22,6 +22,15 @@
 //   holding from that tick on. Tick 0 is the first logic tick, after <file>.go appears, with an
 //   active camera that wasn't seen before (entering a course). While it runs, the HID timer stops writing
 //   the pad ring and the pad gets exactly one sample just before each logic tick.
+// SM3DL_VR_CLIP=log|off
+//   Probe the actor clipping judge's range tests: 0x33013c (view frustum widened by the actor's
+//   radius, with the far distance in s2, -1 for none) and 0x330134 (the same with the judge's own
+//   far distance at judge+0x58), called from the group and single-actor judges at 0x3313c4 and
+//   0x331464. "log" counts their calls and results per logic tick and where they ran, and logs the
+//   judge's camera (judge+0x24 position, +0x18 forward, +0x58 far distance) against the real
+//   camera every 300 ticks. "off" also answers "in range"
+//   to every call, so nothing is clipped. That changes game logic (clipped actors don't move); it's
+//   for measuring what clipping hides, never for play.
 #include "frontend/frontend.h"
 #include "log.h"
 #include "memory.h"
@@ -44,6 +53,8 @@ void f_003a19bc_orig(Ctx *ctx);
 void f_0024b12c_orig(Ctx *ctx);
 void f_0036de88(Ctx *ctx); // LookAt: rebuilds the 3x4 view at cam+4 from pos, at, up
 void f_00265b90(Ctx *ctx); // stereo camera setup from the central camera
+void f_0033013c_orig(Ctx *ctx);
+void f_00330134_orig(Ctx *ctx);
 }
 
 namespace hle {
@@ -74,6 +85,12 @@ struct Wide {
     float dist = 4, pitch = 45, fov = 0;
     std::filesystem::path file;
 } wide;
+
+struct Clip {
+    int mode = 0; // 0 none, 1 log, 2 off
+    uint32_t judge = 0;
+    uint32_t in_logic = 0, out_logic = 0, in_render = 0, out_render = 0;
+} clip;
 
 struct State {
     std::FILE *csv = nullptr;
@@ -120,6 +137,10 @@ void init() {
         }
         LOG("vr: capture camera dist x%.2f pitch %.1f fov %.1f%s%s", wide.dist, wide.pitch, wide.fov,
             wide.file.empty() ? "" : " while ", wide.file.string().c_str());
+    }
+    if (const char *e = std::getenv("SM3DL_VR_CLIP")) {
+        clip.mode = std::strcmp(e, "off") == 0 ? 2 : 1;
+        LOG("vr: clipping probe %s", clip.mode == 2 ? "off (nothing clipped; logic changes)" : "log");
     }
     if (const char *e = std::getenv("SM3DL_VR_STATE")) {
         state.csv = std::fopen(e, "wb");
@@ -286,6 +307,20 @@ void log_tick() {
     state.rng_logic = state.rng_other = state.n_logic = state.n_other = 0;
 }
 
+void clip_tick() {
+    if (!clip.mode) return;
+    uint32_t tick = rd(TICKS) + 1;
+    if (tick % 300 == 0 && clip.judge) {
+        uint32_t j = clip.judge, cam = rd(ACTIVE);
+        LOG("vr: clip tick %u judge %08x pos %.1f %.1f %.1f fwd %.3f %.3f %.3f far %.0f | real camera %.1f %.1f %.1f | "
+            "last tick: logic %u in %u out, render %u in %u out",
+            tick, j, rdf(j + 0x24), rdf(j + 0x28), rdf(j + 0x2c), rdf(j + 0x18), rdf(j + 0x1c), rdf(j + 0x20), rdf(j + 0x58),
+            cam ? rdf(cam + 0x34) : 0.f, cam ? rdf(cam + 0x38) : 0.f, cam ? rdf(cam + 0x3c) : 0.f, clip.in_logic,
+            clip.out_logic, clip.in_render, clip.out_render);
+    }
+    clip.in_logic = clip.out_logic = clip.in_render = clip.out_render = 0;
+}
+
 void script_tick() {
     if (script.path.empty()) return;
     uint32_t tick = rd(TICKS) + 1;
@@ -351,6 +386,7 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         if (!(rd(DISPATCH) & 1)) { // the logic tick runs next
             script_tick();
             log_tick();
+            clip_tick();
         }
         uint32_t cam = rd(ACTIVE);
         if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));
@@ -371,6 +407,22 @@ extern "C" void f_0024b12c(Ctx *RECOMP_RESTRICT ctx) {
     if (!rendering) state.rng_logic = (state.rng_logic * 0x01000193u) ^ v, state.n_logic++;
     else state.rng_other = (state.rng_other * 0x01000193u) ^ v, state.n_other++;
 }
+
+// the clipping judge's range tests: r0 the judge, s0/s1 the actor's position and radius pair,
+// s2 the far distance (0x33013c) or the judge's own (0x330134); r0 = 1 when the actor is in range
+static void clip_probe(Ctx *ctx, void (*orig)(Ctx *)) {
+    if (!clip.mode) {
+        orig(ctx);
+        return;
+    }
+    clip.judge = ctx->r[0];
+    orig(ctx);
+    bool in = ctx->r[0] != 0;
+    (rendering ? (in ? clip.in_render : clip.out_render) : (in ? clip.in_logic : clip.out_logic))++;
+    if (clip.mode == 2) ctx->r[0] = 1;
+}
+extern "C" void f_0033013c(Ctx *RECOMP_RESTRICT ctx) { clip_probe(ctx, f_0033013c_orig); }
+extern "C" void f_00330134(Ctx *RECOMP_RESTRICT ctx) { clip_probe(ctx, f_00330134_orig); }
 
 namespace sm3dl_vr {
 // the real camera's pos/at/up while the capture camera is in place (for the capture record)

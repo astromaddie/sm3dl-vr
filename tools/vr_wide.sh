@@ -9,8 +9,9 @@
 #   tools/vr_wide.sh logic <game dir> <work dir> <seed userdata> <script> [wide params]
 #       Into 1-1 with the tick-keyed input script (SM3DL_VR_SCRIPT) and the per-tick state log
 #       (SM3DL_VR_STATE) in <work>/state.csv. With wide params the capture camera is on all along.
+#   VR_CLIP=log|off passes SM3DL_VR_CLIP through (the actor clipping probe; "off" changes logic).
 set -euo pipefail
-MODE=$1 GAME=$2 WORK=$3 SEED=$4
+MODE=$1 GAME=$(cd "$2" && pwd) WORK=$3 SEED=$4   # GAME absolute: cleanup matches the exe path
 shift 4
 SCRIPT=
 if [ "$MODE" = logic ]; then SCRIPT=$1; shift; fi
@@ -35,6 +36,7 @@ else
     [ -n "${VR_DUMP:-}" ] && ENVS+=(SM3DL_VR_DUMP="$(win "$WORK")")   # heap dumps for finding state
 fi
 [ -n "${VR_MARIO:-}" ] && ENVS+=(SM3DL_VR_MARIO="$VR_MARIO")          # Mario's position, once found
+[ -n "${VR_CLIP:-}" ] && ENVS+=(SM3DL_VR_CLIP="$VR_CLIP")             # clipping probe: log, or off (logic changes)
 ( cd "$GAME" && env "${ENVS[@]}" ./SuperMario3DLandRecompiled.exe > "$WORK/game.log" 2>&1 ) &
 GAME_PID=$!
 cleanup() {

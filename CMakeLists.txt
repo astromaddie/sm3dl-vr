@@ -59,12 +59,14 @@ if(NOT TRANSLATED_CODE OR NOT EXISTS "${GENERATED}/alon_eur_payload.inc")
     message(FATAL_ERROR "Prepare the game with build.cmd on Windows or build.sh on Linux")
 endif()
 if(SM3DL_VR)
-    # The capture camera and the RNG check (src/vr_camera.cpp) take over two game functions:
-    # the 60 fps patch's camera_entry and the xorshift RNG.
-    foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c")
+    # The capture camera, the RNG check and the clipping probe (src/vr_camera.cpp) take over the
+    # 60 fps patch's camera_entry, the xorshift RNG and the actor clipping judge's two range tests
+    # (0x330134 is 0x33013c with the judge's far distance; the recompiler inlined it).
+    foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c" "recomp_0033.c:f_00330134,f_0033013c")
         string(REPLACE ":" ";" wrap "${wrap}")
         list(GET wrap 0 file)
         list(GET wrap 1 function)
+        string(REPLACE "," ";" function "${function}")
         set(wrapped "${CMAKE_CURRENT_BINARY_DIR}/vr_wrapped/${file}")
         add_custom_command(OUTPUT "${wrapped}"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/vr_wrap.py"
