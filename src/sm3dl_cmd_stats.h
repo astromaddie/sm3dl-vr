@@ -20,7 +20,8 @@ inline std::atomic<int64_t> texture_ns{0};      // texture lookups in draw setup
 inline std::atomic<int64_t> flush_ns{0}, setup_flush_ns{0}; // all batch flushes, those inside draw setup
 inline std::atomic<int64_t> flushes_lut{0}, flushes_read{0}, flushes_other{0};
 inline std::atomic<int64_t> upload_ns{0}, record_ns{0}, submit_ns{0}, fence_ns{0}, fence_waits{0};
-inline std::atomic<int64_t> lut_swaps{0};     // table changes that took a new texture instead of a flush
+inline std::atomic<int64_t> lut_swaps{0};     // draws that switch to other lighting or fog tables
+inline std::atomic<int64_t> lut_uploads{0};   // table contents new to the texture cache
 inline int flush_reason = 0; // 1: a lighting or fog table changed, 2: a CPU read of drawn memory
 inline bool in_setup = false;
 

@@ -5,7 +5,9 @@ from pathlib import Path
 
 from coherent_pica_fast import coherent_pica_fast
 from coherent_timer import coherent_timer
-from frame_speed import gpu_fence, gpu_luts, gpu_stats, pica_chunked_workers, pica_mid_draws, pica_stats, pica_workers
+from frame_speed import (gpu_fence, gpu_lut_cache, gpu_luts, gpu_opaque_variant, gpu_stats, gpu_vertex_buffer,
+                         internal_lut_dirty, pica_chunked_workers, pica_lut_dirty, pica_mid_draws, pica_stats,
+                         pica_workers)
 from prepare_runtime import edit, prepare
 
 
@@ -162,8 +164,12 @@ def main():
     edit(src / 'hle/gsp.cpp', alon_gsp)
     edit(src / 'video/pica.cpp', coherent_pica_fast)
     edit(src / 'kernel/kernel.cpp', coherent_timer)
-    edit(src / 'video/pica.cpp', lambda source: pica_mid_draws(pica_chunked_workers(pica_workers(pica_stats(source)))))
-    edit(src / 'video/gpu/gpu.cpp', lambda source: gpu_fence(gpu_luts(gpu_stats(source))))
+    edit(src / 'video/pica.cpp',
+         lambda source: pica_lut_dirty(pica_mid_draws(pica_chunked_workers(pica_workers(pica_stats(source))))))
+    edit(src / 'video/internal.h', internal_lut_dirty)
+    pica_frag = src / 'video/gpu/shaders/pica.frag'
+    edit(src / 'video/gpu/gpu.cpp', lambda source: gpu_opaque_variant(
+        gpu_vertex_buffer(gpu_lut_cache(gpu_fence(gpu_luts(gpu_stats(source))))), pica_frag))
     if args.vr:
         from vr_runtime import apply
         apply(src, edit)
