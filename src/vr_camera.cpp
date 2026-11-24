@@ -98,6 +98,8 @@ void xr_hold_game(); // src/vr_xr.cpp: returns once the game may run (the headse
 int xr_game_frames(); // src/vr_xr.cpp: 30 or 60 guest frames drawn a second while the headset is on
 }
 
+static std::string actor_name(uint32_t actor);
+
 namespace sm3dl_vr {
 namespace {
 
@@ -187,6 +189,7 @@ struct Script {
     int start_tick = 0;
     frontend::Input now{};
 } script;
+std::chrono::steady_clock::time_point script_t0;
 
 // the real camera while the capture camera is in place
 uint32_t swapped = 0;
@@ -432,8 +435,15 @@ void frozen_tick() {
             "%u other draw requests for kept actors",
             tick, frozen.kept.size(), frozen.dropped, frozen.reconnects_dropped, frozen.other);
     if (frozen.on && frozen.cache && tick % 300 == 0) {
-        LOG("vr: frozen cache tick %u: %u draws skipped for cached actors, %u drawn live, over %u walks", tick,
-            frozen.cached_skips, frozen.live_draws, frozen.walks);
+        LOG("vr: frozen cache tick %u: %u draws skipped for cached actors, %u drawn live, over %u walks; %zu kept, %zu by "
+            "model, %zu with no model yet",
+            tick, frozen.cached_skips, frozen.live_draws, frozen.walks, frozen.kept.size(), frozen.by_model.size(),
+            frozen.unmapped.size());
+        if (std::getenv("SM3DL_VR_DIAG_UNMAPPED")) {
+            std::string names;
+            for (uint32_t a : frozen.unmapped) names += " " + actor_name(a);
+            LOG("vr: no model:%s", names.c_str());
+        }
         pica::gpu::vr_cache_log(tick);
     }
 }
@@ -456,6 +466,7 @@ void script_tick() {
     if (cam && !known && !script.armed && !script.running) before.push_back(cam), known = true;
     if (script.armed && cam && !known) {
         script.armed = false, script.running = true, script.start_tick = int(tick);
+        script_t0 = std::chrono::steady_clock::now();
         LOG("vr: input script starts at tick %u (camera %08x)", tick, cam);
     }
     if (!script.running) return;
@@ -479,7 +490,10 @@ void script_tick() {
     if (std::find(capture_at.begin(), capture_at.end(), t) != capture_at.end()) capture_due = true; // at the draw
     if (!script.lines.empty() && t == script.lines.back().first + 1) {
         std::ofstream(script.path + ".done").put('\n');
-        LOG("vr: input script done at tick %u", tick);
+        // the course's wall time over the same ticks in every run: the fair speed comparison
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - script_t0).count();
+        LOG("vr: input script done at tick %u, %.2f s after it started (%.1f logic ticks a second)", tick, secs,
+            secs > 0 ? (tick - uint32_t(script.start_tick)) / secs : 0.0);
     }
     if (const char *dump = std::getenv("SM3DL_VR_DUMP"); dump && (t == 230 || t == 320 || t == 334)) {
         // the guest heap, for finding state by how it changes (uncommitted pages left zero)
@@ -810,7 +824,8 @@ extern "C" void f_00190f58(Ctx *RECOMP_RESTRICT ctx) {
             int state = pica::gpu::vr_cache_state(actor);
             k.check = frozen.check && (state == 2 || state == 4);
             k.cached = state == 2 && !frozen.check;
-            if (k.cached && frozen.walks >= k.next_check)
+            static const bool no_check = std::getenv("SM3DL_VR_DIAG_NOCHECK") != nullptr; // measuring only
+            if (k.cached && frozen.walks >= k.next_check && !no_check)
                 k.next_check = frozen.walks + CHECK_EVERY, k.cached = false, k.check = true;
             if (k.cached) pica::gpu::vr_cache_insert(lo, actor);
             else frozen.live_draws++;
