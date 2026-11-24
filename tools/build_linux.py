@@ -191,6 +191,8 @@ def main():
     parser.add_argument("--language", choices=LANGUAGES)
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--output-directory", type=Path, default=ROOT / "dist/linux-x64")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="stop after the generated code and game resources (the Steam Frame build uses them)")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("This build requires Linux x86-64.")
@@ -232,6 +234,8 @@ def run_build(args):
     prepare_game(args, clockwork, alon_patch)
     print("Build stage: Preparing game resources", flush=True)
     prepare_system_resources()
+    if args.prepare_only:
+        return
     print("Build stage: Compiling the game", flush=True)
     build = BUILD / "linux-Release"
     subprocess.run(["cmake", "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",

@@ -7,7 +7,7 @@ def once(source, old, new):
     return source.replace(old, new)
 
 
-def coherent_pica_fast(source):
+def _coherent_pica_fast(source):
     source = once(source, '// A pool of threads for parallel vertex shading:', '''// The 60 Hz trial is latency sensitive. On a hybrid Windows CPU keep
 // PICA dispatch and vertex shading on the allowed faster cores only.
 struct CoherentPerformanceSets {
@@ -208,3 +208,18 @@ Vertex shade_mapped(const Vec4 in[16], const OutputMap &map, CompiledVertex comp
                   '                    e.v = shade_index(index);')
     return once(source, '                loader.read(index, attrs);\n                Vertex v = shade(attrs, map, compiled);',
                 '                Vertex v = shade_index(index);')
+
+
+def coherent_pica_fast(source):
+    source = _coherent_pica_fast(source)
+    # GCC 10's libstdc++ (the Steam Frame's sniper sysroot) has no atomic wait/notify.
+    source = '#include "sm3dl_atomic_wait.h"\n' + source
+    for old, new in (
+            ('generation[i].notify_one();', 'sm3dl_atomic_notify_one(generation[i]);'),
+            ('pending.wait(left, std::memory_order_acquire);',
+             'sm3dl_atomic_wait(pending, left, std::memory_order_acquire);'),
+            ('generation[lane].wait(seen, std::memory_order_acquire);',
+             'sm3dl_atomic_wait(generation[lane], seen, std::memory_order_acquire);'),
+            ('pending.notify_one();', 'sm3dl_atomic_notify_one(pending);')):
+        source = once(source, old, new)
+    return source
