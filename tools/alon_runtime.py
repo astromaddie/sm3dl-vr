@@ -149,6 +149,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('upstream', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--vr', action='store_true', help='add the VR capture and replay hooks')
     args = parser.parse_args()
     # Keep the main port's fixes without the old synthetic Vulkan midpoints.
     prepare(args.upstream, args.output, experimental_geometry=False)
@@ -160,6 +161,9 @@ def main():
     edit(src / 'hle/gsp.cpp', alon_gsp)
     edit(src / 'video/pica.cpp', coherent_pica_fast)
     edit(src / 'kernel/kernel.cpp', coherent_timer)
+    if args.vr:
+        from vr_runtime import apply
+        apply(src, edit)
 
 
 if __name__ == '__main__':

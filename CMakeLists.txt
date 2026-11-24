@@ -40,11 +40,17 @@ else()
     add_subdirectory("${UPSTREAM}/SDL3-3.4.0-linux" "${CMAKE_CURRENT_BINARY_DIR}/sdl" EXCLUDE_FROM_ALL)
     set(DXC "${UPSTREAM}/dxc-linux-1.8.2505.1/bin/dxc")
 endif()
+option(SM3DL_VR "Add the VR capture and replay hooks (desktop research builds)" OFF)
+set(SM3DL_VR_ARGS)
+if(SM3DL_VR)
+    set(SM3DL_VR_ARGS --vr)
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    tools/prepare_runtime.py tools/alon_runtime.py tools/coherent_pica_fast.py tools/coherent_timer.py)
+    tools/prepare_runtime.py tools/alon_runtime.py tools/coherent_pica_fast.py tools/coherent_timer.py
+    tools/vr_runtime.py)
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/alon_runtime.py"
-            "${UPSTREAM}/clockwork-master/runtime" "${RUNTIME}"
+            "${UPSTREAM}/clockwork-master/runtime" "${RUNTIME}" ${SM3DL_VR_ARGS}
     COMMAND_ERROR_IS_FATAL ANY
 )
 
@@ -139,3 +145,15 @@ foreach(entry estimate screen_motion interpolate)
     target_sources(SuperMario3DLand PRIVATE "${header}")
 endforeach()
 target_include_directories(SuperMario3DLand PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(SM3DL_VR)
+    set(VR_HEADER "${CMAKE_CURRENT_BINARY_DIR}/sm3dl_vr_replay.inc")
+    add_custom_command(OUTPUT "${VR_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_lcd.py"
+                "${DXC}" "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay.hlsl" "${VR_HEADER}"
+                --symbol sm3dl_vr_replay --profile vs_6_0
+        DEPENDS tools/compile_lcd.py src/vr_replay.hlsl "${DXC}"
+        VERBATIM)
+    target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}")
+    set_source_files_properties("${RUNTIME}/src/video/gpu/gpu.cpp" PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay_gpu.inc")
+endif()

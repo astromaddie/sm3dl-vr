@@ -76,6 +76,25 @@ Result: built and packaged in 2 min 11 s. All 7 ctest checks passed (`cartridge_
 - On the CPU rasterizer the guest runs at about 23 frames a second, with about 11.8 logic updates a second (`alon:` lines). Rasterizing takes about 910 ms of every second, so this run says nothing about real speed.
 - Scripted presses (`SM3DL_PRESS=a@150,...`) didn't get past the title in a 150 s run. I didn't find out why, so course-level evidence still needs a machine with a working SDL_GPU Vulkan device, or the Windows build.
 
+## Windows build on a real GPU (2026-11-24)
+
+WSLg has no SDL_GPU backend, so real-GPU runs happen on Windows. This PC has an RTX 5080 and the repo's portable build uses Vulkan.
+
+- `build.cmd -Portable -Cartridge <rom> -Language en` from the worktree. Everything it downloads (LLVM-MinGW, CMake, Ninja, Python, Rust) lands in `build/p`, sources in `build/upstream`, the build in `build/windows-Portable-Release`, the game in `dist`. Nothing goes to C:.
+- Run it from PowerShell with `C:\Windows\System32` first on `PATH`. Under a Git Bash `PATH`, `tar` resolves to Git's tar, which reads `D:` as a remote host and fails to unpack the toolchain.
+- All 7 tests passed. The game runs at 59.8 fps on the GPU renderer.
+- The VR research build is a second tree with `-DSM3DL_VR=ON` (same CMake arguments as `Build-Sm3dlPortable` in `scripts/common.ps1`, here `build/windows-vr`). Copy its exe next to the usual `dist` files in a separate folder.
+
+## Getting into a course unattended (2026-11-24)
+
+`SM3DL_CONTROL=<dir>` drives the game from a command file (`hold`, `tap`, `wait`, `shot`), and `SM3DL_TEST_HIDDEN=1` keeps the window hidden while the GPU renderer still runs. `tools/vr_capture.sh <game dir> <work dir> [seed userdata]` does the whole route plus a VR capture.
+
+- Presses: the game logic runs at 30 Hz and only sees a press edge on its own tick. A single tap lands about half the time, and holds of 20 frames or more weren't seen at all. Two 1-frame taps 3 frames apart work. The script also re-presses while the screen doesn't change.
+- From an empty save: three OK dialogs, then B on "Would you like to activate StreetPass", OK on "did not activate", the title (A), file A, the substitute Mii note, about eight A presses through the opening, Right onto the 1-1 node, A. The save is formatted at the file select.
+- The first-run part isn't reliable unattended. In 2 of 4 attempts the game sat on the title with a blank lower screen after the StreetPass prompt and never took input again, once even with no presses at all during the blank phase. I don't know why yet.
+- So pass a seed: the `userdata` of a run that reached the World 1 map (made once, by hand or by a lucky script run). From a seed the route is the title, file A, the opening again (the save doesn't record it yet), the map and 1-1, and that worked both times I ran it.
+- `SM3DL_FPS=1` lines and `shot` screenshots are enough to follow it. For a stuck guest, a thread dump (`kernel::dump_threads`) showed the main thread in IPC and nothing blocked.
+
 ## Next steps for the Frame build
 
 1. Add an `aarch64` cross toolchain file and sysroot prep (copy the Star Fox Enhanced pieces), and allow the arch in `CMakeLists.txt`.
