@@ -312,4 +312,105 @@ I'd measure the replay itself next (two eyes at 760 square on the Frame, through
 
 ## Eye budget decision (2026-11-24)
 
-From the variant numbers the Frame fits about 760 px square eyes at 120 Hz, 890 at 90, or 1,120 at 60. I picked the last: eyes drawn at 60 Hz at about 1,120 px, with the compositor reprojecting to 120. The first headset build measures the real replay cost and sets the eye size from it.
+Option A: the title asks for 90 Hz (its per-app SteamVR rate, set before launch) and draws both eyes every display frame, with no every-other-frame reprojection. The eye size comes from what the replay really costs on the Frame, measured in 1-1 with the table view below (section 11):
+
+| Eye size | GPU per eye pass | GPU busy | fps, missed |
+|---|---|---|---|
+| 1,120 standing | 1.37 ms | 33% | 90.0, 0 |
+| 1,120 running | 1.34 ms | 32% | 90.0, 0 |
+| 1,728 standing | 2.00 ms | 45% | 90.0, 0 |
+| 1,728 running, leaning in | 2.00 ms | 44% | 90.0, 0 |
+
+So the eyes are 1,728 square, the runtime's recommended size. That's about 5 ms of an 11.1 ms frame on the GPU, game included, which leaves about 55% free. The table view is much cheaper than the section 10 estimate because the cut table and the sky cover most of each eye, and the sky is cheap. Going above 1,728 would still fit on these numbers (about 2.6 ms an eye at 2,160), but that's past what the runtime asks for, so I'd only try it if the picture looks soft. `eye_size` changes it on the next launch.
+
+## 11. The table on the Frame (2026-11-24)
+
+The first headset build put the eye inside the level: 0.45 m per 1000 units made 1-1 room-sized. Now it's a miniature on a table in front of a seated player.
+
+- The table is a 0.7 m square. Its top is 0.5 m below the recentred head and its centre 0.6 m in front, so you look down on it at about 40 degrees.
+- The level sits on it at 0.25 m per 1000 units, centred on the game camera's target. About 2,800 units around the target fit on the table, which in 1-1 is the stretch the game camera shows plus a bit. Mario is about 2.5 cm tall.
+- Past the table's sides, and more than 0.15 m below its top, the level is cut. The replay vertex stage gets five more clip distances, the four sides and the floor as planes, composed with each draw's way back to world space, so each is one dot product with the captured vertex. Planes are exact under clip-distance interpolation, so large ground triangles get a straight cut, which a radius test per vertex wouldn't give. A plain dark base fills the cut, so the cut reads as the edge of a model rather than a hole.
+- Why cut rather than fade: a fade would need the alpha in every fragment variant and would still show the rest of the level as a ghost around the table. Keeping only the sky gives a clean silhouette and costs nothing in the fragment stage.
+- The sky is the game's own dome, drawn from the head's centre at infinity. Everything else more than 30,000 units from the camera (the backdrop hills, distant clouds, a far flock of birds) is left out: drawn around the head at infinity it hung over the table as giant green pillars and a pink cluster. The dome is told apart by its centroid, which sits near the camera (a sphere around it), where backdrop pieces sit off to one side. Behind everything each course eye starts with a fill of the game's sky colour, the average of the top screen's top row eased in over about 2 s, so a gap in the dome never shows the clear colour.
+- The square stays put in the play space and the level turns and scrolls under it, following the camera's heading and target (smoothed as before).
+- The top screen stays on a small monitor, 24 cm wide, standing on the far edge's rim and leaning back about 26 degrees to face the seated head. The HUD-only picture still comes out empty, so the monitor shows the whole top screen for now, HUD included. At its first size (42 cm, hanging above the edge) it read as a stray picture in the scene.
+
+What the stray HUD pieces were. The coin and timer counters on the ground near Mario are the course's 3D HUD: perspective draws with no depth target, drawn from outside any camera walk (the log's `src=3`), at the top corners of the game's screen. Their c86..c89 still holds a perspective P, so they passed as world geometry. Perspective draws without a depth test are their own kind now (overlay), kept in the frame and never drawn on the table; 5 to 15 a frame in 1-1. The dark translucent rectangle in the older dumps was the empty HUD-only panel with its dark backing (`hud_panel=2`); the monitor replaced it.
+
+The pale translucent sheet over the near ground was fog. The eyes take the fog's depth from the game's own camera (zs / w per vertex, vr_replay.hlsl), and the table draws raw triangles the game clipped, some with vertices behind its camera (w <= 0), where zs / w is garbage and whole triangles fog up white. Those vertices take the near plane's depth now. It wasn't any of the blended draws without depth writes: the f3 dumps drew each of those alone and none was the sheet.
+
+Every world draw, translucent ones included, gets the four sides, the floor and a ceiling (`table_ceiling`, 0.6 m above the top). A dump from 1.5 m straight above shows nothing past the table. What looks like overhang at the near corners in the seated dumps is walls cut flush at the table's edge, seen in perspective from above.
+
+### Game frames in VR (2026-11-24)
+
+The first builds drew all 60 guest frames a second in VR, and the game couldn't keep up: in 1-1 with the eyes on it ran 40 to 43 dispatches and 20 to 21.5 logic updates a second, 70% speed, where the flat build holds 59.8 and 29.9. One run took it apart in the same scene (10 s windows):
+
+| What ran | Logic updates/s |
+|---|---|
+| Eyes and the live capture | 17.9 to 20.3 |
+| Eyes, no capture | 20.5 to 22.7 |
+| Capture, no eyes | 24.5 |
+| Neither | 28.9 |
+
+Both halves cost a lot, and even with neither the VR build sits below 30, because the frozen actors stay drawn. The capture adds about 3 ms of assembly a guest frame on the command thread (the 9 MB raw-triangle copy), and the eyes add about 130 ms a second of end-of-list flush time (the shared queue and SDL's submit lock), with no GPU fence waits behind it. Trimming those wouldn't have reached 30 with headroom.
+
+So in VR the game draws 30 frames a second (`game_frames`, default 30). The 60 fps patch alternates a logic frame and a blended in-between frame; the eyes redraw the newest frame at 90 Hz anyway, so the in-between one buys nothing on the table. Every other top frame is skipped on the GX stream: its command lists are acknowledged without drawing and its memory fills are left out, so its top transfer copies the last drawn frame again and the guest gets its interrupts as before. Counting frames at the top display transfer keeps each frame whole; reading the dispatch and logic counters on the command thread didn't, because it runs behind the game thread.
+
+| 1-1, eyes on at 1728 and 90 Hz | Dispatches/s | Logic updates/s | Commands + list-end flush | Eye fps, missed |
+|---|---|---|---|---|
+| 60 game frames | 53 to 57 | 26.5 to 28.3 | about 870 ms/s | 90.0, 0 |
+| 30 game frames, standing | 59.8 | 29.9 | about 510 ms/s | 90.0, 0 |
+| 30 game frames, running | 59.8 | 29.9 | about 510 ms/s | 90.0, 0 |
+
+Exactly 599 top frames drawn and 599 skipped every 10 s. Logic with the 622-tick input script (SM3DL_VR_SCRIPT, the state log keyed by tick from the script's start): 30 against 60 game frames, identical on every tick except 0 and 1, the course timer at load, the same split as section 10. The table's motion is 30 Hz now; head motion stays at 90.
+
+### Keys and defaults
+
+In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
+
+| Key | Default | What it does |
+|---|---|---|
+| table_distance | 0.6 | metres from the head to the table's centre |
+| table_height | -0.5 | metres from the head to the table top |
+| table_scale | 0.25 | metres per 1000 game units |
+| table_size | 0.7 | the square table's side in metres |
+| table_depth | 0.15 | metres below the top the level still shows |
+| table_ceiling | 0.6 | metres above the top the level still shows |
+| table_edge | 1 | 1 cuts the level at the table and draws the base, 0 shows it all |
+| table_yaw | 0 | degrees on top of the camera's heading |
+| eye_size | 1728 | eye pixels, square (next launch) |
+| eye_rate | 0 | 0 draws every frame; 60 draws every other frame at 120 Hz |
+| game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
+| snap_angle | 30 | degrees per table snap turn |
+| hud_panel | 1 | 1 the top screen as a monitor, 2 the HUD-only picture, 0 none |
+
+### Controls
+
+| Frame controller | 3DS or table |
+|---|---|
+| Left stick | Circle Pad |
+| A, B | B, A (jump) |
+| X, Y | Y, X (run and grab) |
+| Left trigger | L (crouch) |
+| Right trigger or right grip | R (crouch) |
+| Left and right bumpers | ZL, ZR |
+| Menu | Start |
+| View, short press | Select |
+| View, hold 1 s | Recentre |
+| D-pad | D-pad; Up also uses the reserve item |
+| Right stick left or right | Turn the table by snap_angle |
+| Left grip held, right stick left or right | Table scale |
+| Left grip held, right stick up or down | Table higher and farther, or lower and nearer |
+
+Changes from the right stick are saved to `vr.ini` a second after you let go.
+
+### Wear test
+
+Seated, about 10 minutes in 1-1:
+
+1. Launch SM3DLFrameVR, sit, and hold View for a second once the course shows to recentre.
+2. Check the table: it should sit below your eyes at a comfortable reach, with Mario and the area around him readable and the cut edge clean.
+3. Move your head side to side and lean in. The level should hold still on the table with solid depth, no swimming.
+4. Play the first half of 1-1. Note anything that pops, flickers or floats off the table, and the pale sheet at the near edge.
+5. Try the left grip with the right stick for scale and height, and snap turns, and say which settings felt right (they're in `vr.ini` afterwards).
+6. Tell me if the monitor at the far edge is readable and whether you'd rather have the HUD somewhere else.

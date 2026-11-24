@@ -10,11 +10,14 @@ def replace_once(source, old, new):
 def vr_gpu(source):
     edits = [
         ('#include "gpu.h"\n',
-         '#include "gpu.h"\n#include <array>\n#include <bit>\n#include <deque>\n#include <filesystem>\n#include <fstream>\n'
+         '#include "gpu.h"\n#include "vr_live.h"\n#include <array>\n#include <bit>\n#include <deque>\n#include <filesystem>\n#include <fstream>\n'
          '#include <map>\n#include <mutex>\n#include <sstream>\n#include <thread>\n\n'
          'namespace sm3dl_vr {  // src/vr_camera.cpp\nbool real_camera(float out[9], float cap[9]);\nfloat capture_fov();\nfloat game_cot();\n'
-         'extern bool probe_on;\nvoid probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\n}\n'),
-        ('#include "sm3dl_interpolate.inc"\n', '#include "sm3dl_interpolate.inc"\n#include "sm3dl_vr_replay.inc"\n'),
+         'extern bool probe_on;\nvoid probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\n}\n'
+         '// held while the headset thread records eyes that read the game\'s textures (vr_live_gpu.inc)\n'
+         'static std::mutex vr_live_textures;\n#include <condition_variable>\n#include <unordered_set>\n'),
+        ('#include "sm3dl_interpolate.inc"\n', '#include "sm3dl_interpolate.inc"\n#include "sm3dl_vr_replay.inc"\n'
+         '#include "sm3dl_vr_panel_vs.inc"\n#include "sm3dl_vr_panel_ps.inc"\n'),
         ('void begin_list() {', '#include "vr_replay_gpu.inc"\n\nvoid begin_list() {'),
         # a cached frozen actor's draw: its own vertex buffer and the replay vertex stage's matrix
         ('    bool interpolated = false;\n};\n\nstruct TextureUpload',
@@ -28,6 +31,9 @@ def vr_gpu(source):
          '    uint32_t tri = cur_tris++;\n    vr_raw_triangle(v0, v1, v2);\n    vr_cache_triangle(v0, v1, v2);'),
         ('        batch.push_back(cur);\n    }\n}',
          '        batch.push_back(cur);\n    }\n    vr_end_draw(cur.count != 0);\n    vr_cache_end_draw(cur.count != 0);\n}'),
+        ('void trim_caches(uint64_t idle) {\n', 'void trim_caches(uint64_t idle) {\n    std::lock_guard vr_lk(vr_live_textures);\n'),
+        ('        for (const auto &[key, entry] : textures) SDL_ReleaseGPUTexture(dev, entry.tex);\n        textures.clear();\n        hd_pack_enabled = hd;',
+         '        std::lock_guard vr_lk(vr_live_textures);\n        for (const auto &[key, entry] : textures) SDL_ReleaseGPUTexture(dev, entry.tex);\n        textures.clear();\n        hd_pack_enabled = hd;'),
         ('    clear_new_depth(cmd);\n    if (!vbuf) batch.clear();',
          '    clear_new_depth(cmd);\n    vr_before_draws(cmd);\n    vr_cache_before_draws(cmd);\n'
          '    if (!vbuf) std::erase_if(batch, [](const DrawRec &d) { return !d.vr_vbuf; });'),
@@ -41,7 +47,7 @@ def vr_gpu(source):
          '            {d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]}, {d.vr_lut ? d.vr_lut : d.lut ? d.lut : lut_tex, nearest_clamp}};\n'
          '        SDL_BindGPUFragmentSamplers(pass, 0, tex, 4);\n'
          '        if (d.vr_vbuf) {\n'
-         '            struct {\n                float depth[4];\n                float eye[16];\n            } u{};\n'
+         '            struct {\n                float depth[4];\n                float eye[16];\n                float opts[4];\n            } u{};\n'
          '            std::memcpy(u.depth, d.depth_map, sizeof u.depth);\n'
          '            std::memcpy(u.eye, d.vr_eye, sizeof u.eye);\n'
          '            SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);\n'
@@ -50,6 +56,8 @@ def vr_gpu(source):
          '        }\n'),
         ('        s->reload = false;\n        if (s->depth) {',
          '        s->reload = false;\n        vr_fill(s.get(), value, control);\n        if (s->depth) {'),
+        ('    if (land_bottom) publish_course_hud();\n    f.latest = slot;\n',
+         '    if (land_bottom) publish_course_hud();\n    f.latest = slot;\n    vrl_lcd(out, land_top, land_bottom);\n'),
         ('    flush();\n    if (alias && overwritten(src)) return false;',
          '    flush();\n    vr_transfer(src, top, right_eye);\n    if (alias && overwritten(src)) return false;'),
     ]
@@ -62,7 +70,7 @@ bool vr_capturing() { return vr_capture_active(); }
 void vr_note_input(const float *in16x4, const float *out) { vr_note_input_impl(in16x4, out); }
 void vr_cache_list(bool start) { vr_cache_run(start); }
 void vr_cache_jump_from(uint32_t word) { vr_cache_jump(word); }
-void vr_cache_walk(const float view[12]) { vr_cache_walk_impl(view); }
+void vr_cache_walk(const float view[12], const float pau[9]) { vr_cache_walk_impl(view, pau); }
 void vr_cache_span(uint32_t lo, uint32_t hi, uint32_t actor, int mode) { vr_cache_span_impl(lo, hi, actor, mode); }
 void vr_cache_insert(uint32_t at, uint32_t actor) { vr_cache_insert_impl(at, actor); }
 int vr_cache_state(uint32_t actor) { return vr_cache_state_impl(actor); }
@@ -97,7 +105,11 @@ def vr_pica(source):
     source = replace_once(source, '        if (jump < 0) return;\n',
                           '        if (jump < 0) return;\n        if (gpu::active()) gpu::vr_cache_jump_from(gpu::vr_cmd_word);\n')
     source = replace_once(source, 'namespace pica {', 'namespace sm3dl_vr { // src/vr_camera.cpp\nextern bool probe_on;\n'
-                          'void probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\n}\n\nnamespace pica {')
+                          'void probe_gpu(uint32_t kind, uint32_t a, uint32_t b);\nbool skip_list();\n}\n\nnamespace pica {')
+    # VR at 30 game frames: the lists of the dispatch between logic ticks aren't drawn (vr_camera.cpp)
+    source = replace_once(source, 'void run_command_list(uint32_t addr, uint32_t size) {\n',
+                          'void run_command_list(uint32_t addr, uint32_t size) {\n'
+                          '    if (sm3dl_vr::skip_list()) return;\n')
     return replace_once(
         source,
         '        return shade(attrs, map, compiled);\n    };\n    if (n >= 512 && !indexed) {',
@@ -176,10 +188,58 @@ def vr_log(source):
                         '    if (vr_trace_hook) vr_trace_hook(ctx, addr);\n')
 
 
+SDL_DECLS = '''
+struct SDL_GPUDevice;
+namespace sm3dl_vr { // src/vr_xr.cpp: the OpenXR host (does nothing unless the headset is on)
+void xr_before_device();
+void xr_start(SDL_GPUDevice *device);
+bool xr_input(frontend::Input &in);
+}
+'''
+
+
+def vr_sdl(source):
+    # OpenXR: the runtime makes SDL's Vulkan instance and device, the headset starts once the GPU
+    # renderer is up, and the controllers merge into the 3DS pad next to the SDL gamepads
+    source = replace_once(source, '#include "course_pause_menu.h"\n', '#include "course_pause_menu.h"\n' + SDL_DECLS)
+    source = replace_once(source, '            device = SDL_CreateGPUDeviceWithProperties(props);\n',
+                          '            sm3dl_vr::xr_before_device();\n            device = SDL_CreateGPUDeviceWithProperties(props);\n')
+    source = replace_once(source, '    if (device && !pica::gpu::init(device)) LOG("GPU renderer unavailable; drawing on the CPU");\n',
+                          '    if (device && !pica::gpu::init(device)) LOG("GPU renderer unavailable; drawing on the CPU");\n'
+                          '    if (device && pica::gpu::active()) sm3dl_vr::xr_start(device);\n')
+    source = replace_once(source, '        for (SDL_Gamepad *g : pads) in.buttons |= gamepad_buttons(g, in.circle_x, in.circle_y);\n',
+                          '        for (SDL_Gamepad *g : pads) in.buttons |= gamepad_buttons(g, in.circle_x, in.circle_y);\n'
+                          '        const bool vr_reserve = sm3dl_vr::xr_input(in);\n')
+    return replace_once(source, '            std::lock_guard lk(input_lock);\n            reserve_tap.apply(in, pica::course_reserve_ready(), SDL_GetTicks());\n',
+                        '            std::lock_guard lk(input_lock);\n'
+                        '            if (vr_reserve) reserve_tap.press(SDL_GAMEPAD_BUTTON_DPAD_UP, pica::course_reserve_ready(), SDL_GetTicks());\n'
+                        '            reserve_tap.apply(in, pica::course_reserve_ready(), SDL_GetTicks());\n')
+
+
+def vr_gsp(source):
+    # VR at 30 game frames (vr_camera.cpp): every other top frame is drawn. A skipped frame doesn't
+    # clear its targets either, so its top transfer copies the last drawn frame again, and the top
+    # transfer is where a frame ends
+    source = replace_once(source, 'namespace hle {\n',
+                          'namespace sm3dl_vr {\nbool skip_list();\nvoid frame_transfer(uint32_t out_height);\n}\n\nnamespace hle {\n')
+    source = replace_once(source, '            pica::display_transfer(c[1], c[2], c[3], c[4], c[5]);\n',
+                          '            pica::display_transfer(c[1], c[2], c[3], c[4], c[5]);\n'
+                          '            sm3dl_vr::frame_transfer(c[4] >> 16);\n')
+    fills = ('            memory_fill(c[1], c[2], c[3], c[7] & 0xFFFF);\n'
+             '            memory_fill(c[4], c[5], c[6], c[7] >> 16);\n'
+             '            pica::wide_memory_filled(c[1], c[3]);\n'
+             '            pica::wide_memory_filled(c[4], c[6]);\n'
+             '            pica::gpu::memory_fill(c[1], c[3], c[2], c[7] & 0xFFFF);\n'
+             '            pica::gpu::memory_fill(c[4], c[6], c[5], c[7] >> 16);\n')
+    return replace_once(source, fills, '            if (!sm3dl_vr::skip_list()) {\n' + fills + '            }\n')
+
+
 def apply(src, edit):
+    edit(src / 'hle/gsp.cpp', vr_gsp)
     edit(src / 'log.cpp', vr_log)
     edit(src / 'video/gpu/gpu.cpp', vr_gpu)
     edit(src / 'video/gpu/gpu.h', vr_gpu_header)
     edit(src / 'video/pica.cpp', vr_pica)
     edit(src / 'kernel/kernel.cpp', vr_kernel)
     edit(src / 'hle/hid.cpp', vr_hid)
+    edit(src / 'frontend/sdl.cpp', vr_sdl)

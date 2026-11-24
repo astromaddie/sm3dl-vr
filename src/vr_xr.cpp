@@ -1,0 +1,1368 @@
+// OpenXR host for the Steam Frame (SM3DL_VR builds). The game's own window and flat rendering
+// carry on as before; this adds a headset thread that draws the live table replay
+// (src/vr_live_gpu.inc) into the eyes.
+//
+// - Binding: XR_KHR_vulkan_enable2. SDL_GPU's Vulkan instance and device are made by the runtime
+//   (xrCreateVulkanInstanceKHR, xrGetVulkanGraphicsDevice2KHR, xrCreateVulkanDeviceKHR) through a
+//   small pinned SDL patch (tools/sdl_xr.py), so the game, its window and the eyes share one device
+//   and one queue. The swapchain images are wrapped as SDL textures. SDL's submit lock is held
+//   around the OpenXR calls that may use the queue (begin and end frame, acquire and release).
+// - Pacing: xrWaitFrame. The title runs at 90 Hz (its per-app SteamVR rate, set before launch) and
+//   draws both eyes every display frame. eye_rate = 60 at a 120 Hz display still draws fresh eyes
+//   every other frame and resubmits the layer between, for comparison. The eyes are submitted
+//   before the images are released, and released before xrEndFrame.
+// - Standby (SYNCHRONIZED without shouldRender) and focus loss: no eyes, no input, the game waits
+//   at the top of its next dispatch (vr_camera.cpp), and the loop keeps polling.
+// - The table: in the play space (LOCAL, recentred on a View hold), a table_size square whose top
+//   is table_height below the head and whose centre is table_distance in front of it. The level sits
+//   on it at table_scale metres per 1000 game units, centred on the game camera's target and turned
+//   so the game camera looks away from you (both smoothed). Geometry past the table's sides, or more
+//   than table_depth below its top, is cut by clip planes in the replay vertex stage, and a plain
+//   base fills the cut. The sky stays at infinity around the head.
+//
+// Settings: <data dir>/vr.ini (key=value; only the keys you change are written), each overridable
+// with SM3DL_VR_<KEY>. Diagnostics (one-shot diag.env only): SM3DL_VR_FORCE_RENDER=1 draws in
+// standby from a synthetic seated head and keeps the game running (with SM3DL_VR_FORCE_FILE=<path>,
+// the eyes only while that file exists, so the standby rendering stays short); SM3DL_VR_DIAG_VIEWS=
+// "<seconds>:<yaw>:<x>:<y>:<z>:<name>,..." (seconds from the first table view) moves that synthetic
+// head and writes both eyes to
+// SM3DL_VR_DUMP_DIR as <name>_eye0.png and <name>_eye1.png. SM3DL_VR_XR=0 turns the headset off.
+#include "frontend/frontend.h"
+#include "log.h"
+#include "vr_live.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if SM3DL_VR_XR
+#include "sm3dl_sdl_xr.h"
+#define XR_USE_GRAPHICS_API_VULKAN
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+#include <csignal>
+#include <ctime>
+#endif
+
+namespace sm3dl_vr {
+
+#if !SM3DL_VR_XR
+// no OpenXR in this build (the desktop research build): the headset never starts
+void xr_before_device() {}
+void xr_start(SDL_GPUDevice *) {}
+bool xr_input(frontend::Input &) { return false; }
+void xr_hold_game() {}
+int xr_game_frames() { return 60; }
+#else
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+// ---- settings (settings-standard.md key names where they apply) ----
+struct Settings {
+    float table_distance = 0.6f; // metres from the recentred head to the table's centre
+    float table_height = -0.5f;  // metres from the head to the table top (below it)
+    float table_scale = 0.25f;   // metres per 1000 game units (Mario is about 100 units tall)
+    float table_size = 0.7f;     // metres, the square table's side; the level is cut at its edges
+    float table_depth = 0.15f;   // metres below the top that the level still shows (pits, lower ground)
+    float table_ceiling = 0.6f;  // metres above the top that the level still shows
+    int table_edge = 1;          // 1: cut the level at the table and draw its base; 0: no cut
+    float table_yaw = 0;         // degrees, on top of the game camera's heading
+    int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
+    int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
+    int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
+    int snap_angle = 30;
+    int hud_panel = 1;           // 1: the top screen as a small monitor at the table's far edge;
+                                 // 2: only the HUD's 2D draws (not working yet); 0: none
+} cfg;
+std::set<std::string> edited;
+std::filesystem::path cfg_path;
+std::mutex cfg_lock;
+double cfg_dirty_at = 0;
+
+const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_ceiling", "table_edge",
+                      "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_panel"};
+
+void set_key(const std::string &k, const std::string &v) {
+    float f = std::strtof(v.c_str(), nullptr);
+    if (k == "table_distance") cfg.table_distance = std::clamp(f, 0.2f, 3.0f);
+    else if (k == "table_height") cfg.table_height = std::clamp(f, -1.5f, 0.5f);
+    else if (k == "table_scale") cfg.table_scale = std::clamp(f, 0.02f, 10.0f);
+    else if (k == "table_size") cfg.table_size = std::clamp(f, 0.2f, 3.0f);
+    else if (k == "table_depth") cfg.table_depth = std::clamp(f, 0.0f, 2.0f);
+    else if (k == "table_ceiling") cfg.table_ceiling = std::clamp(f, 0.05f, 5.0f);
+    else if (k == "table_edge") cfg.table_edge = int(f) ? 1 : 0;
+    else if (k == "table_yaw") cfg.table_yaw = std::fmod(f, 360.0f);
+    else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
+    else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
+    else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
+    else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
+    else if (k == "hud_panel") cfg.hud_panel = std::clamp(int(f), 0, 2);
+}
+std::string get_key(const std::string &k) {
+    char b[32];
+    if (k == "table_distance") std::snprintf(b, sizeof b, "%.3f", cfg.table_distance);
+    else if (k == "table_height") std::snprintf(b, sizeof b, "%.3f", cfg.table_height);
+    else if (k == "table_scale") std::snprintf(b, sizeof b, "%.4f", cfg.table_scale);
+    else if (k == "table_size") std::snprintf(b, sizeof b, "%.3f", cfg.table_size);
+    else if (k == "table_depth") std::snprintf(b, sizeof b, "%.3f", cfg.table_depth);
+    else if (k == "table_ceiling") std::snprintf(b, sizeof b, "%.3f", cfg.table_ceiling);
+    else if (k == "table_edge") std::snprintf(b, sizeof b, "%d", cfg.table_edge);
+    else if (k == "table_yaw") std::snprintf(b, sizeof b, "%.1f", cfg.table_yaw);
+    else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
+    else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
+    else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
+    else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
+    else if (k == "hud_panel") std::snprintf(b, sizeof b, "%d", int(cfg.hud_panel));
+    else b[0] = 0;
+    return b;
+}
+
+void load_settings() {
+    const char *dir = std::getenv("SM3DL_DATA_DIR");
+    cfg_path = std::filesystem::path(dir ? dir : ".") / "vr.ini";
+    std::ifstream in(cfg_path);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto eq = line.find('=');
+        if (eq == std::string::npos || line[0] == '#' || line[0] == ';') continue;
+        set_key(line.substr(0, eq), line.substr(eq + 1));
+    }
+    // environment overrides: used for this run, never written back
+    for (const char *k : KEYS) {
+        std::string name = "SM3DL_VR_";
+        for (const char *c = k; *c; c++) name += char(std::toupper(static_cast<unsigned char>(*c)));
+        if (const char *e = std::getenv(name.c_str())) set_key(k, e);
+    }
+    std::string s;
+    for (const char *k : KEYS) s += std::string(" ") + k + "=" + get_key(k);
+    LOG("[vr] settings%s (%s)", s.c_str(), cfg_path.string().c_str());
+}
+
+// writes the keys changed in the headset, keeping every other line as it was (atomic rename)
+void save_settings() {
+    std::vector<std::string> lines;
+    std::set<std::string> done;
+    {
+        std::ifstream in(cfg_path);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto eq = line.find('=');
+            std::string k = eq == std::string::npos ? "" : line.substr(0, eq);
+            if (edited.count(k)) line = k + "=" + get_key(k), done.insert(k);
+            lines.push_back(line);
+        }
+    }
+    for (const auto &k : edited)
+        if (!done.count(k)) lines.push_back(k + "=" + get_key(k));
+    auto tmp = cfg_path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        for (auto &l : lines) out << l << '\n';
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, cfg_path, ec);
+}
+
+const char *env_or(const char *name, const char *fallback) {
+    const char *v = std::getenv(name);
+    return v && *v ? v : fallback;
+}
+
+double now_s() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return double(t.tv_sec) + double(t.tv_nsec) * 1e-9;
+}
+double thread_s() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return double(t.tv_sec) + double(t.tv_nsec) * 1e-9;
+}
+
+// ---- row-major 4x4 doubles ----
+struct M4 {
+    double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+};
+M4 mul(const M4 &a, const M4 &b) {
+    M4 r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double s = 0;
+            for (int k = 0; k < 4; k++) s += a.m[i * 4 + k] * b.m[k * 4 + j];
+            r.m[i * 4 + j] = s;
+        }
+    return r;
+}
+M4 translate(double x, double y, double z) {
+    M4 r;
+    r.m[3] = x, r.m[7] = y, r.m[11] = z;
+    return r;
+}
+M4 scale(double x, double y, double z) {
+    M4 r;
+    r.m[0] = x, r.m[5] = y, r.m[10] = z;
+    return r;
+}
+M4 rot_y(double a) { // x' = c x + s z, z' = -s x + c z
+    M4 r;
+    double c = std::cos(a), s = std::sin(a);
+    r.m[0] = c, r.m[2] = s, r.m[8] = -s, r.m[10] = c;
+    return r;
+}
+M4 rot_x(double a) {
+    M4 r;
+    double c = std::cos(a), s = std::sin(a);
+    r.m[5] = c, r.m[6] = -s, r.m[9] = s, r.m[10] = c;
+    return r;
+}
+M4 from_quat(const XrQuaternionf &q) {
+    M4 r;
+    double x = q.x, y = q.y, z = q.z, w = q.w;
+    r.m[0] = 1 - 2 * (y * y + z * z), r.m[1] = 2 * (x * y - z * w), r.m[2] = 2 * (x * z + y * w);
+    r.m[4] = 2 * (x * y + z * w), r.m[5] = 1 - 2 * (x * x + z * z), r.m[6] = 2 * (y * z - x * w);
+    r.m[8] = 2 * (x * z - y * w), r.m[9] = 2 * (y * z + x * w), r.m[10] = 1 - 2 * (x * x + y * y);
+    return r;
+}
+// the play space to the eye: the inverse of the eye's pose
+M4 view_of(const XrPosef &p) {
+    M4 r = from_quat(p.orientation), v;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) v.m[i * 4 + j] = r.m[j * 4 + i];
+    for (int i = 0; i < 3; i++)
+        v.m[i * 4 + 3] = -(v.m[i * 4] * p.position.x + v.m[i * 4 + 1] * p.position.y + v.m[i * 4 + 2] * p.position.z);
+    return v;
+}
+M4 rotation_only(M4 v) {
+    v.m[3] = v.m[7] = v.m[11] = 0;
+    return v;
+}
+// the eye's projection in the PICA's depth convention, as the replay's world draws expect: clip z
+// in [-w, 0], near at 0 and far at -w, then depth = -z/w through the draws' own depth scale
+M4 projection(const XrFovf &f, double n, double fa) {
+    double l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
+    M4 p;
+    std::memset(p.m, 0, sizeof p.m);
+    p.m[0] = 2 / (r - l), p.m[2] = (r + l) / (r - l);
+    p.m[5] = 2 / (u - d), p.m[6] = (u + d) / (u - d);
+    p.m[10] = fa / (fa - n), p.m[11] = fa * n / (fa - n);
+    p.m[14] = -1;
+    return p;
+}
+void to_float(const M4 &a, float out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = float(a.m[i]);
+}
+double wrap_pi(double a) {
+    while (a > kPi) a -= 2 * kPi;
+    while (a < -kPi) a += 2 * kPi;
+    return a;
+}
+
+constexpr double NEAR_M = 0.03, FAR_M = 600, SKY_M = 400;
+
+struct Eye {
+    XrSwapchain chain = XR_NULL_HANDLE;
+    std::vector<SDL_GPUTexture *> images;
+    SDL_GPUTexture *depth = nullptr;
+};
+
+struct Pad {
+    uint32_t buttons = 0;
+    float lx = 0, ly = 0;
+    bool reserve = false; // a D-pad Up press, for the reserve item tap
+};
+
+struct DiagView {
+    double at;
+    float yaw, pitch, x, y, z;
+    std::string name;
+    bool done = false;
+};
+
+struct Host {
+    // runtime
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSystemId system = XR_NULL_SYSTEM_ID;
+    XrSession session = XR_NULL_HANDLE;
+    XrSpace play = XR_NULL_HANDLE, view = XR_NULL_HANDLE;
+    XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+    bool running = false, has_frame_profile = false, has_refresh = false;
+    PFN_xrGetVulkanGraphicsRequirements2KHR get_requirements = nullptr;
+    PFN_xrCreateVulkanInstanceKHR create_vk_instance = nullptr;
+    PFN_xrGetVulkanGraphicsDevice2KHR get_vk_device = nullptr;
+    PFN_xrCreateVulkanDeviceKHR create_vk_device = nullptr;
+    PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh = nullptr;
+    PFN_xrGetDisplayRefreshRateFB get_refresh = nullptr;
+    SDL_GPUDevice *dev = nullptr;
+    Eye eyes[2];
+    uint32_t w = 0, h = 0;
+    XrEnvironmentBlendMode blend = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    // actions
+    XrActionSet set = XR_NULL_HANDLE;
+    XrAction move = XR_NULL_HANDLE, look = XR_NULL_HANDLE, a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE,
+             y = XR_NULL_HANDLE, trig_l = XR_NULL_HANDLE, trig_r = XR_NULL_HANDLE, bump_l = XR_NULL_HANDLE,
+             bump_r = XR_NULL_HANDLE, grip_l = XR_NULL_HANDLE, grip_r = XR_NULL_HANDLE, menu = XR_NULL_HANDLE,
+             view_btn = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
+    XrAction dpad[4] = {};
+    XrPath hands[2] = {};
+    bool actions = false, profile_logged = false;
+    // state
+    std::thread thread;
+    std::atomic<bool> active{false}, quit{false};
+    bool force = false, forcing = false;
+    std::string force_file;
+    std::mutex pad_lock;
+    Pad pad;
+    bool trig_held[2] = {}, look_armed = true, look_muted = false;
+    double view_down_at = -1, select_until = 0;
+    bool view_recentred = false;
+    double user_yaw = 0; // snap turns, radians
+    bool recentre_pending = true;
+    double focused_since = -1;
+    // the table anchor, smoothed (world units, radians)
+    double anchor[3] = {}, heading = 0;
+    bool anchored = false;
+    uint64_t anchor_serial = 0;
+    double last_anchor_t = 0;
+    int course_frames = 0, flat_frames = 0;
+    bool course = false;
+    // the layer last submitted (repeated on the frames between fresh eyes)
+    XrCompositionLayerProjectionView views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    bool have_layer = false;
+    uint64_t frame_index = 0;
+    // diagnostics
+    std::vector<DiagView> diag;
+    float diag_yaw = 0, diag_pitch = 0, diag_pos[3] = {0, 0, 0};
+    bool described = false;
+    std::string dump_dir;
+    double started = 0, course_since = -1; // the first table view (the diagnostic schedule starts there)
+    // [vr-perf]
+    double perf_since = 0, last_display = 0;
+    uint64_t perf_display = 0, perf_fresh = 0, perf_missed = 0, perf_published0 = 0, perf_top0 = 0;
+    double sum_wait = 0, sum_record = 0, sum_submit = 0, sum_frame_cpu = 0, max_record = 0;
+    int64_t last_display_time = 0;
+    double last_cpu = 0;
+} xr;
+
+bool ok(XrResult r, const char *what) {
+    if (XR_SUCCEEDED(r)) return true;
+    char name[XR_MAX_RESULT_STRING_SIZE] = {};
+    if (xr.instance == XR_NULL_HANDLE || XR_FAILED(xrResultToString(xr.instance, r, name)))
+        std::snprintf(name, sizeof name, "%d", int(r));
+    LOG("[openxr] %s failed: %s", what, name);
+    return false;
+}
+
+XrPath path(const char *s) {
+    XrPath p = XR_NULL_PATH;
+    xrStringToPath(xr.instance, s, &p);
+    return p;
+}
+
+template <class F> void with_queue(F &&f) {
+    SM3DL_LockVulkanQueue(xr.dev);
+    f();
+    SM3DL_UnlockVulkanQueue(xr.dev);
+}
+
+// ---- the SDL hooks: the runtime makes the Vulkan instance and device ----
+VkResult hook_instance(void *, PFN_vkGetInstanceProcAddr gipa, const VkInstanceCreateInfo *info, VkInstance *out) {
+    XrVulkanInstanceCreateInfoKHR ci{XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
+    ci.systemId = xr.system;
+    ci.pfnGetInstanceProcAddr = gipa;
+    ci.vulkanCreateInfo = info;
+    VkResult vr = VK_ERROR_INITIALIZATION_FAILED;
+    XrResult r = xr.create_vk_instance(xr.instance, &ci, out, &vr);
+    LOG("[openxr] Vulkan instance from the runtime: %s, VkResult %d (API %u.%u)", XR_SUCCEEDED(r) ? "ok" : "failed",
+        int(vr), info->pApplicationInfo ? VK_API_VERSION_MAJOR(info->pApplicationInfo->apiVersion) : 0,
+        info->pApplicationInfo ? VK_API_VERSION_MINOR(info->pApplicationInfo->apiVersion) : 0);
+    return XR_SUCCEEDED(r) ? vr : VK_ERROR_INITIALIZATION_FAILED;
+}
+VkPhysicalDevice hook_physical(void *, VkInstance instance) {
+    XrVulkanGraphicsDeviceGetInfoKHR gi{XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
+    gi.systemId = xr.system;
+    gi.vulkanInstance = instance;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    ok(xr.get_vk_device(xr.instance, &gi, &pd), "xrGetVulkanGraphicsDevice2KHR");
+    return pd;
+}
+VkResult hook_device(void *, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                     VkDevice *out) {
+    XrVulkanDeviceCreateInfoKHR di{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
+    di.systemId = xr.system;
+    di.pfnGetInstanceProcAddr = gipa;
+    di.vulkanPhysicalDevice = physical;
+    di.vulkanCreateInfo = info;
+    VkResult vr = VK_ERROR_INITIALIZATION_FAILED;
+    XrResult r = xr.create_vk_device(xr.instance, &di, out, &vr);
+    LOG("[openxr] Vulkan device from the runtime: %s, VkResult %d, %u extensions from SDL",
+        XR_SUCCEEDED(r) ? "ok" : "failed", int(vr), info->enabledExtensionCount);
+    return XR_SUCCEEDED(r) ? vr : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+bool create_instance() {
+    uint32_t n = 0;
+    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &n, nullptr))) return false;
+    std::vector<XrExtensionProperties> ext(n, {XR_TYPE_EXTENSION_PROPERTIES});
+    xrEnumerateInstanceExtensionProperties(nullptr, n, &n, ext.data());
+    auto offered = [&](const char *name) {
+        for (auto &e : ext)
+            if (!std::strcmp(e.extensionName, name)) return true;
+        return false;
+    };
+    if (!offered(XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) {
+        LOG("[openxr] the runtime has no XR_KHR_vulkan_enable2; staying flat");
+        return false;
+    }
+    std::vector<const char *> on{XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    xr.has_frame_profile = offered("XR_VALVE_frame_controller_interaction");
+    xr.has_refresh = offered(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    if (xr.has_frame_profile) on.push_back("XR_VALVE_frame_controller_interaction");
+    if (xr.has_refresh) on.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+    std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "SM3DL Frame VR");
+    std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "sm3dl");
+    ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+    ci.enabledExtensionCount = uint32_t(on.size());
+    ci.enabledExtensionNames = on.data();
+    if (!ok(xrCreateInstance(&ci, &xr.instance), "xrCreateInstance")) return false;
+    XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+    xrGetInstanceProperties(xr.instance, &props);
+    LOG("[openxr] runtime %s %u.%u.%u; %u extensions offered, frame controller %d, refresh %d", props.runtimeName,
+        unsigned(XR_VERSION_MAJOR(props.runtimeVersion)), unsigned(XR_VERSION_MINOR(props.runtimeVersion)),
+        unsigned(XR_VERSION_PATCH(props.runtimeVersion)), n, int(xr.has_frame_profile), int(xr.has_refresh));
+    XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
+    si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    if (!ok(xrGetSystem(xr.instance, &si, &xr.system), "xrGetSystem")) return false;
+    auto fn = [](const char *name, auto &out) {
+        xrGetInstanceProcAddr(xr.instance, name, reinterpret_cast<PFN_xrVoidFunction *>(&out));
+        return out != nullptr;
+    };
+    if (!fn("xrGetVulkanGraphicsRequirements2KHR", xr.get_requirements) ||
+        !fn("xrCreateVulkanInstanceKHR", xr.create_vk_instance) || !fn("xrGetVulkanGraphicsDevice2KHR", xr.get_vk_device) ||
+        !fn("xrCreateVulkanDeviceKHR", xr.create_vk_device))
+        return false;
+    if (xr.has_refresh) fn("xrEnumerateDisplayRefreshRatesFB", xr.enumerate_refresh), fn("xrGetDisplayRefreshRateFB", xr.get_refresh);
+    XrGraphicsRequirementsVulkan2KHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
+    if (!ok(xr.get_requirements(xr.instance, xr.system, &req), "xrGetVulkanGraphicsRequirements2KHR")) return false;
+    LOG("[openxr] Vulkan %u.%u to %u.%u", unsigned(XR_VERSION_MAJOR(req.minApiVersionSupported)),
+        unsigned(XR_VERSION_MINOR(req.minApiVersionSupported)), unsigned(XR_VERSION_MAJOR(req.maxApiVersionSupported)),
+        unsigned(XR_VERSION_MINOR(req.maxApiVersionSupported)));
+    return true;
+}
+
+bool suggest(const char *profile, const std::vector<std::pair<XrAction, const char *>> &binds) {
+    std::vector<XrActionSuggestedBinding> list;
+    for (auto &[a, p] : binds) list.push_back({a, path(p)});
+    XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    s.interactionProfile = path(profile);
+    s.suggestedBindings = list.data();
+    s.countSuggestedBindings = uint32_t(list.size());
+    XrResult r = xrSuggestInteractionProfileBindings(xr.instance, &s);
+    LOG("[openxr] suggest %s (%zu bindings): %s", profile, list.size(), XR_SUCCEEDED(r) ? "ok" : "refused");
+    return XR_SUCCEEDED(r);
+}
+
+void create_actions() {
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::snprintf(si.actionSetName, sizeof si.actionSetName, "game");
+    std::snprintf(si.localizedActionSetName, sizeof si.localizedActionSetName, "Game");
+    if (!ok(xrCreateActionSet(xr.instance, &si, &xr.set), "xrCreateActionSet")) return;
+    xr.hands[0] = path("/user/hand/left"), xr.hands[1] = path("/user/hand/right");
+    auto make = [](XrAction &a, const char *name, const char *loc, XrActionType type, bool both = false) {
+        XrActionCreateInfo ci{XR_TYPE_ACTION_CREATE_INFO};
+        ci.actionType = type;
+        std::snprintf(ci.actionName, sizeof ci.actionName, "%s", name);
+        std::snprintf(ci.localizedActionName, sizeof ci.localizedActionName, "%s", loc);
+        if (both) ci.countSubactionPaths = 2, ci.subactionPaths = xr.hands;
+        return ok(xrCreateAction(xr.set, &ci, &a), name);
+    };
+    const auto B = XR_ACTION_TYPE_BOOLEAN_INPUT, F = XR_ACTION_TYPE_FLOAT_INPUT, V = XR_ACTION_TYPE_VECTOR2F_INPUT;
+    bool good = make(xr.move, "circle_pad", "Circle Pad", V) && make(xr.look, "table_stick", "Turn and Adjust the Table", V) &&
+                make(xr.a, "button_b", "B (Jump)", B) && make(xr.b, "button_a", "A (Jump)", B) &&
+                make(xr.x, "button_y", "Y (Run and Grab)", B) && make(xr.y, "button_x", "X (Run and Grab)", B) &&
+                make(xr.trig_l, "button_l", "L (Crouch)", F) && make(xr.trig_r, "button_r", "R (Crouch)", F) &&
+                make(xr.bump_l, "button_zl", "ZL", B) && make(xr.bump_r, "button_zr", "ZR", B) &&
+                make(xr.grip_l, "adjust", "Adjust the Table", F) && make(xr.grip_r, "button_r_grip", "R (Grip)", F) &&
+                make(xr.menu, "start", "Start", B) && make(xr.view_btn, "select_recentre", "Select and Recentre", B) &&
+                make(xr.dpad[0], "dpad_up", "D-Pad Up and Reserve Item", B) && make(xr.dpad[1], "dpad_down", "D-Pad Down", B) &&
+                make(xr.dpad[2], "dpad_left", "D-Pad Left", B) && make(xr.dpad[3], "dpad_right", "D-Pad Right", B) &&
+                make(xr.haptic, "haptic", "Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT, true);
+    if (!good) return;
+    // the Frame profile: face buttons by position as the flat port maps them (the Frame's bottom
+    // button is the 3DS's B, the right one A, the left Y, the top X)
+    std::vector<std::pair<XrAction, const char *>> frame = {
+        {xr.move, "/user/hand/left/input/thumbstick"},      {xr.look, "/user/hand/right/input/thumbstick"},
+        {xr.a, "/user/hand/right/input/a/click"},           {xr.b, "/user/hand/right/input/b/click"},
+        {xr.x, "/user/hand/right/input/x/click"},           {xr.y, "/user/hand/right/input/y/click"},
+        {xr.trig_l, "/user/hand/left/input/trigger/value"}, {xr.trig_r, "/user/hand/right/input/trigger/value"},
+        {xr.grip_l, "/user/hand/left/input/squeeze/value"}, {xr.grip_r, "/user/hand/right/input/squeeze/value"},
+        {xr.menu, "/user/hand/right/input/menu/click"},     {xr.view_btn, "/user/hand/left/input/view/click"},
+        {xr.haptic, "/user/hand/left/output/haptic"},       {xr.haptic, "/user/hand/right/output/haptic"}};
+    auto dpad = frame;
+    dpad.insert(dpad.end(), {{xr.dpad[0], "/user/hand/left/input/dpad_up/click"},
+                             {xr.dpad[1], "/user/hand/left/input/dpad_down/click"},
+                             {xr.dpad[2], "/user/hand/left/input/dpad_left/click"},
+                             {xr.dpad[3], "/user/hand/left/input/dpad_right/click"}});
+    auto bumpers = dpad;
+    bumpers.insert(bumpers.end(), {{xr.bump_l, "/user/hand/left/input/bumper/click"},
+                                   {xr.bump_r, "/user/hand/right/input/bumper/click"}});
+    // one path the profile doesn't have refuses the whole profile: fall back step by step
+    if (xr.has_frame_profile && !suggest("/interaction_profiles/valve/frame_controller_valve", bumpers) &&
+        !suggest("/interaction_profiles/valve/frame_controller_valve", dpad))
+        suggest("/interaction_profiles/valve/frame_controller_valve", frame);
+    suggest("/interaction_profiles/valve/index_controller",
+            {{xr.move, "/user/hand/left/input/thumbstick"}, {xr.look, "/user/hand/right/input/thumbstick"},
+             {xr.a, "/user/hand/right/input/a/click"}, {xr.b, "/user/hand/right/input/b/click"},
+             {xr.x, "/user/hand/left/input/a/click"}, {xr.y, "/user/hand/left/input/b/click"},
+             {xr.trig_l, "/user/hand/left/input/trigger/value"}, {xr.trig_r, "/user/hand/right/input/trigger/value"},
+             {xr.grip_l, "/user/hand/left/input/squeeze/value"}, {xr.grip_r, "/user/hand/right/input/squeeze/value"},
+             {xr.menu, "/user/hand/right/input/thumbstick/click"}, {xr.view_btn, "/user/hand/left/input/thumbstick/click"},
+             {xr.haptic, "/user/hand/left/output/haptic"}, {xr.haptic, "/user/hand/right/output/haptic"}});
+    suggest("/interaction_profiles/oculus/touch_controller",
+            {{xr.move, "/user/hand/left/input/thumbstick"}, {xr.look, "/user/hand/right/input/thumbstick"},
+             {xr.a, "/user/hand/right/input/a/click"}, {xr.b, "/user/hand/right/input/b/click"},
+             {xr.x, "/user/hand/left/input/x/click"}, {xr.y, "/user/hand/left/input/y/click"},
+             {xr.trig_l, "/user/hand/left/input/trigger/value"}, {xr.trig_r, "/user/hand/right/input/trigger/value"},
+             {xr.grip_l, "/user/hand/left/input/squeeze/value"}, {xr.grip_r, "/user/hand/right/input/squeeze/value"},
+             {xr.menu, "/user/hand/left/input/menu/click"}, {xr.view_btn, "/user/hand/left/input/thumbstick/click"},
+             {xr.haptic, "/user/hand/left/output/haptic"}, {xr.haptic, "/user/hand/right/output/haptic"}});
+    XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    at.countActionSets = 1;
+    at.actionSets = &xr.set;
+    xr.actions = ok(xrAttachSessionActionSets(xr.session, &at), "xrAttachSessionActionSets");
+    LOG("[openxr] controller actions %s", xr.actions ? "attached" : "unavailable");
+}
+
+void buzz(float amplitude, double seconds) {
+    if (!xr.actions) return;
+    for (int h = 0; h < 2; h++) {
+        XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+        v.amplitude = amplitude;
+        v.duration = XrDuration(seconds * 1e9);
+        v.frequency = XR_FREQUENCY_UNSPECIFIED;
+        XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+        hi.action = xr.haptic;
+        hi.subactionPath = xr.hands[h];
+        xrApplyHapticFeedback(xr.session, &hi, reinterpret_cast<XrHapticBaseHeader *>(&v));
+    }
+}
+
+bool create_session() {
+    VkInstance vi;
+    VkPhysicalDevice pd;
+    VkDevice vd;
+    Uint32 family, index;
+    if (!SM3DL_GetVulkanHandles(xr.dev, &vi, &pd, &vd, &family, &index)) {
+        LOG("[openxr] the GPU device isn't Vulkan; staying flat");
+        return false;
+    }
+    XrGraphicsBindingVulkan2KHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR};
+    binding.instance = vi, binding.physicalDevice = pd, binding.device = vd;
+    binding.queueFamilyIndex = family, binding.queueIndex = index;
+    XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO};
+    ci.next = &binding;
+    ci.systemId = xr.system;
+    if (!ok(xrCreateSession(xr.instance, &ci, &xr.session), "xrCreateSession")) return false;
+    LOG("[openxr] session on SDL's Vulkan device (queue family %u, queue %u)", family, index);
+    XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    rs.poseInReferenceSpace.orientation.w = 1;
+    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    if (!ok(xrCreateReferenceSpace(xr.session, &rs, &xr.play), "LOCAL space")) return false;
+    rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    ok(xrCreateReferenceSpace(xr.session, &rs, &xr.view), "VIEW space");
+    uint32_t n = 0;
+    xrEnumerateEnvironmentBlendModes(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr);
+    std::vector<XrEnvironmentBlendMode> modes(n);
+    xrEnumerateEnvironmentBlendModes(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n, modes.data());
+    std::string m;
+    for (auto x : modes) m += " " + std::to_string(int(x));
+    xr.blend = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    LOG("[openxr] blend modes:%s; using opaque (1)", m.c_str());
+    if (xr.enumerate_refresh && xr.get_refresh) {
+        uint32_t rn = 0;
+        xr.enumerate_refresh(xr.session, 0, &rn, nullptr);
+        std::vector<float> rates(rn);
+        xr.enumerate_refresh(xr.session, rn, &rn, rates.data());
+        float cur = 0;
+        xr.get_refresh(xr.session, &cur);
+        std::string t;
+        for (float r : rates) t += " " + std::to_string(int(std::lround(r)));
+        // the per-app SteamVR rate is set before launch (frame.sh); never requested here
+        LOG("[openxr] refresh offered:%s Hz; current %.1f Hz", t.c_str(), double(cur));
+    }
+    return true;
+}
+
+bool create_swapchains() {
+    uint32_t n = 0;
+    xrEnumerateSwapchainFormats(xr.session, 0, &n, nullptr);
+    std::vector<int64_t> formats(n);
+    xrEnumerateSwapchainFormats(xr.session, n, &n, formats.data());
+    std::string list;
+    for (auto f : formats) list += " " + std::to_string(f);
+    // The game's targets are RGBA8 holding gamma-encoded colour, and so are the eyes: a UNORM
+    // swapchain takes them as they are. An sRGB one is used through a UNORM view (mutable format),
+    // so nothing gets encoded twice.
+    int64_t pick = 0;
+    for (auto f : formats)
+        if (f == VK_FORMAT_R8G8B8A8_UNORM) pick = f;
+    bool mutable_view = false;
+    if (!pick)
+        for (auto f : formats)
+            if (f == VK_FORMAT_R8G8B8A8_SRGB) pick = f, mutable_view = true;
+    LOG("[openxr] swapchain formats:%s; using %lld%s", list.c_str(), (long long)pick,
+        mutable_view ? " (sRGB, written through a UNORM view)" : "");
+    if (!pick) return false;
+    uint32_t vn = 0;
+    xrEnumerateViewConfigurationViews(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &vn, nullptr);
+    std::vector<XrViewConfigurationView> vcv(vn, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    xrEnumerateViewConfigurationViews(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, vn, &vn, vcv.data());
+    if (vn < 2) return false;
+    xr.w = xr.h = uint32_t(std::min<int>(cfg.eye_size, int(std::min(vcv[0].maxImageRectWidth, vcv[0].maxImageRectHeight))));
+    LOG("[openxr] eyes %ux%u (eye_size %d; the runtime recommends %ux%u, at most %ux%u)", xr.w, xr.h, cfg.eye_size,
+        vcv[0].recommendedImageRectWidth, vcv[0].recommendedImageRectHeight, vcv[0].maxImageRectWidth,
+        vcv[0].maxImageRectHeight);
+    for (int e = 0; e < 2; e++) {
+        XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT |
+                        (mutable_view ? XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT : 0);
+        ci.format = pick;
+        ci.sampleCount = 1;
+        ci.width = xr.w, ci.height = xr.h;
+        ci.faceCount = ci.arraySize = ci.mipCount = 1;
+        if (!ok(xrCreateSwapchain(xr.session, &ci, &xr.eyes[e].chain), "xrCreateSwapchain")) return false;
+        uint32_t in = 0;
+        xrEnumerateSwapchainImages(xr.eyes[e].chain, 0, &in, nullptr);
+        std::vector<XrSwapchainImageVulkan2KHR> imgs(in, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+        xrEnumerateSwapchainImages(xr.eyes[e].chain, in, &in, reinterpret_cast<XrSwapchainImageBaseHeader *>(imgs.data()));
+        SDL_GPUTextureCreateInfo ti{};
+        ti.type = SDL_GPU_TEXTURETYPE_2D;
+        ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        ti.width = xr.w, ti.height = xr.h;
+        ti.layer_count_or_depth = 1, ti.num_levels = 1;
+        ti.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        for (auto &img : imgs) {
+            SDL_GPUTexture *t = SM3DL_WrapVulkanImage(xr.dev, &ti, img.image);
+            if (!t) {
+                LOG("[openxr] can't wrap a swapchain image: %s", SDL_GetError());
+                return false;
+            }
+            xr.eyes[e].images.push_back(t);
+        }
+        xr.eyes[e].depth = pica::gpu::vr_live_make_target(xr.w, xr.h, true);
+        LOG("[openxr] eye %d: %u swapchain images", e, in);
+    }
+    return true;
+}
+
+// ---- recentring: the play space follows the head's yaw and position ----
+void recentre(XrTime t) {
+    XrSpace local = XR_NULL_HANDLE;
+    XrReferenceSpaceCreateInfo plain{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    plain.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    plain.poseInReferenceSpace.orientation.w = 1;
+    if (XR_FAILED(xrCreateReferenceSpace(xr.session, &plain, &local))) return;
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    if (XR_SUCCEEDED(xrLocateSpace(xr.view, local, t, &head)) &&
+        (head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+        (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+        M4 r = from_quat(head.pose.orientation);
+        double fx = -r.m[2], fz = -r.m[10]; // the head's forward (-z), flattened
+        double yaw = std::atan2(-fx, -fz);
+        XrReferenceSpaceCreateInfo ci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        ci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        ci.poseInReferenceSpace.orientation = {0, float(std::sin(yaw / 2)), 0, float(std::cos(yaw / 2))};
+        ci.poseInReferenceSpace.position = head.pose.position;
+        XrSpace next = XR_NULL_HANDLE;
+        if (XR_SUCCEEDED(xrCreateReferenceSpace(xr.session, &ci, &next))) {
+            xrDestroySpace(xr.play);
+            xr.play = next;
+            LOG("[vr] recentred: yaw %.1f deg, head at %.2f %.2f %.2f", yaw * 57.2958, double(head.pose.position.x),
+                double(head.pose.position.y), double(head.pose.position.z));
+        }
+    }
+    xrDestroySpace(local);
+}
+
+// ---- controllers ----
+bool bool_state(XrAction a) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = a;
+    XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+    return a && XR_SUCCEEDED(xrGetActionStateBoolean(xr.session, &gi, &s)) && s.isActive && s.currentState;
+}
+float float_state(XrAction a) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = a;
+    XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+    return a && XR_SUCCEEDED(xrGetActionStateFloat(xr.session, &gi, &s)) && s.isActive ? s.currentState : 0.0f;
+}
+XrVector2f stick_state(XrAction a) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = a;
+    XrActionStateVector2f s{XR_TYPE_ACTION_STATE_VECTOR2F};
+    return a && XR_SUCCEEDED(xrGetActionStateVector2f(xr.session, &gi, &s)) && s.isActive ? s.currentState : XrVector2f{0, 0};
+}
+
+void sync_actions(double dt) {
+    if (!xr.actions || xr.state != XR_SESSION_STATE_FOCUSED) {
+        std::lock_guard lk(xr.pad_lock);
+        xr.pad = {};
+        xr.trig_held[0] = xr.trig_held[1] = false;
+        xr.view_down_at = -1;
+        xr.look_muted = true; // after a focus change the stick has to come back to neutral first
+        return;
+    }
+    XrActiveActionSet as{xr.set, XR_NULL_PATH};
+    XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+    si.countActiveActionSets = 1;
+    si.activeActionSets = &as;
+    if (XR_FAILED(xrSyncActions(xr.session, &si))) return;
+    using namespace frontend;
+    const double t = now_s();
+    uint32_t b = 0;
+    if (bool_state(xr.a)) b |= BTN_B;
+    if (bool_state(xr.b)) b |= BTN_A;
+    if (bool_state(xr.x)) b |= BTN_Y;
+    if (bool_state(xr.y)) b |= BTN_X;
+    for (int h = 0; h < 2; h++) { // triggers with hysteresis
+        float v = float_state(h ? xr.trig_r : xr.trig_l);
+        xr.trig_held[h] = xr.trig_held[h] ? v > 0.45f : v > 0.6f;
+    }
+    if (xr.trig_held[0]) b |= BTN_L;
+    if (xr.trig_held[1] || float_state(xr.grip_r) > 0.6f) b |= BTN_R;
+    if (bool_state(xr.bump_l)) b |= BTN_ZL;
+    if (bool_state(xr.bump_r)) b |= BTN_ZR;
+    if (bool_state(xr.menu)) b |= BTN_START;
+    static bool up_was = false;
+    const bool up = bool_state(xr.dpad[0]);
+    if (up) b |= BTN_UP;
+    if (bool_state(xr.dpad[1])) b |= BTN_DOWN;
+    if (bool_state(xr.dpad[2])) b |= BTN_LEFT;
+    if (bool_state(xr.dpad[3])) b |= BTN_RIGHT;
+    // View: a short press is Select, a 1 s hold recentres
+    const bool view = bool_state(xr.view_btn);
+    if (view && xr.view_down_at < 0) xr.view_down_at = t, xr.view_recentred = false;
+    if (view && !xr.view_recentred && t - xr.view_down_at >= 1.0) {
+        xr.view_recentred = true, xr.recentre_pending = true;
+        buzz(0.6f, 0.08);
+    }
+    if (!view && xr.view_down_at >= 0) {
+        if (!xr.view_recentred && t - xr.view_down_at < 1.0) xr.select_until = t + 0.15;
+        xr.view_down_at = -1;
+    }
+    if (t < xr.select_until) b |= BTN_SELECT;
+    XrVector2f lm = stick_state(xr.move);
+    // the right stick: snap turns of the table, or with the left grip held, its size and place
+    XrVector2f rs = stick_state(xr.look);
+    const bool adjust = float_state(xr.grip_l) > 0.5f;
+    const double mag = std::hypot(rs.x, rs.y);
+    if (xr.look_muted) {
+        if (mag < 0.3) xr.look_muted = false;
+    } else if (adjust) {
+        auto dead = [](double v) { return std::fabs(v) < 0.2 ? 0.0 : (v - std::copysign(0.2, v)) / 0.8; };
+        const double sx = dead(rs.x), sy = dead(rs.y);
+        std::lock_guard lk(cfg_lock);
+        if (sx) cfg.table_scale = float(std::clamp(cfg.table_scale * std::pow(1.5, sx * dt), 0.02, 10.0)), edited.insert("table_scale");
+        if (sy) {
+            cfg.table_height = float(std::clamp(cfg.table_height + 0.25 * sy * dt, -1.5, 0.5));
+            cfg.table_distance = float(std::clamp(cfg.table_distance + 0.25 * sy * dt, 0.2, 3.0));
+            edited.insert("table_height"), edited.insert("table_distance");
+        }
+        if (sx || sy) cfg_dirty_at = t;
+        xr.look_armed = false;
+    } else {
+        if (xr.look_armed && std::fabs(rs.x) > 0.7f) {
+            xr.user_yaw += (rs.x > 0 ? 1 : -1) * cfg.snap_angle * kPi / 180;
+            xr.look_armed = false;
+        }
+        if (std::fabs(rs.x) < 0.3f) xr.look_armed = true;
+    }
+    if (!adjust && xr.look_armed == false && mag < 0.3) xr.look_armed = true;
+    static bool was_adjusting = false;
+    if (was_adjusting && !adjust && mag >= 0.3) xr.look_muted = true; // released while deflected
+    was_adjusting = adjust;
+    std::lock_guard lk(xr.pad_lock);
+    xr.pad.buttons = b;
+    xr.pad.lx = lm.x, xr.pad.ly = lm.y;
+    if (up && !up_was) xr.pad.reserve = true;
+    up_was = up;
+    if (!xr.profile_logged) {
+        XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
+        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(xr.session, xr.hands[1], &ps)) && ps.interactionProfile) {
+            char text[XR_MAX_PATH_LENGTH] = {};
+            uint32_t len = 0;
+            xrPathToString(xr.instance, ps.interactionProfile, sizeof text, &len, text);
+            LOG("[openxr] active profile: %s", text);
+            xr.profile_logged = true;
+        }
+    }
+}
+
+// ---- events and the session's life ----
+void poll_events() {
+    XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(xr.instance, &ev) == XR_SUCCESS) {
+        if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            auto &c = reinterpret_cast<XrEventDataSessionStateChanged &>(ev);
+            xr.state = c.state;
+            LOG("[openxr] session state %d", int(c.state));
+            if (c.state == XR_SESSION_STATE_READY) {
+                XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+                bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                xr.running = ok(xrBeginSession(xr.session, &bi), "xrBeginSession");
+            } else if (c.state == XR_SESSION_STATE_STOPPING) {
+                ok(xrEndSession(xr.session), "xrEndSession");
+                xr.running = false;
+            } else if (c.state == XR_SESSION_STATE_EXITING || c.state == XR_SESSION_STATE_LOSS_PENDING) {
+                xr.running = false;
+                xr.quit = true;
+            }
+            if (c.state == XR_SESSION_STATE_FOCUSED) xr.focused_since = now_s();
+            else xr.focused_since = -1;
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+            xr.running = false, xr.quit = true;
+        } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            LOG("[openxr] the system recentred");
+            xr.recentre_pending = true;
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            xr.profile_logged = false;
+        }
+        ev = {XR_TYPE_EVENT_DATA_BUFFER};
+    }
+}
+
+// the synthetic seated head for unattended runs (standby only; never when someone could see it)
+void synthetic_views(XrView views[2]) {
+    for (int e = 0; e < 2; e++) {
+        const double yaw = xr.diag_yaw * kPi / 180, pitch = xr.diag_pitch * kPi / 180;
+        const double ex = e ? 0.0345 : -0.0345;
+        // yaw about y, then pitch about the turned x axis: q = q_yaw * q_pitch
+        const double cy = std::cos(yaw / 2), sy = std::sin(yaw / 2), cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+        views[e].pose.orientation = {float(cy * sp), float(sy * cp), float(-sy * sp), float(cy * cp)};
+        views[e].pose.position = {float(xr.diag_pos[0] + ex * std::cos(yaw)), xr.diag_pos[1],
+                                  float(xr.diag_pos[2] - ex * std::sin(yaw))};
+        views[e].fov = e == 0 ? XrFovf{-1.028f, 0.885f, 0.864f, -1.048f} : XrFovf{-0.885f, 1.028f, 0.864f, -1.048f};
+    }
+}
+
+// the table: world to play space, from the frame's camera (smoothed)
+M4 table_transform(const pica::gpu::VrLiveInfo &info, double t, M4 *rotation) {
+    const float *p = info.pau;
+    double target[3] = {p[3], p[4], p[5]};
+    double fx = p[3] - p[0], fz = p[5] - p[2];
+    double want = std::hypot(fx, fz) > 1e-3 ? std::atan2(fx, -fz) : xr.heading;
+    double jump = std::sqrt((target[0] - xr.anchor[0]) * (target[0] - xr.anchor[0]) +
+                            (target[1] - xr.anchor[1]) * (target[1] - xr.anchor[1]) +
+                            (target[2] - xr.anchor[2]) * (target[2] - xr.anchor[2]));
+    double dt = std::clamp(t - xr.last_anchor_t, 0.0, 0.1);
+    xr.last_anchor_t = t;
+    if (!xr.anchored || jump > 3000) { // a cut, a new course: snap
+        std::memcpy(xr.anchor, target, sizeof target);
+        xr.heading = want;
+        xr.anchored = true;
+    } else {
+        const double kp = 1 - std::exp(-dt / 0.6), ky = 1 - std::exp(-dt / 1.2), kh = 1 - std::exp(-dt / 1.5);
+        xr.anchor[0] += (target[0] - xr.anchor[0]) * kp;
+        xr.anchor[1] += (target[1] - xr.anchor[1]) * ky;
+        xr.anchor[2] += (target[2] - xr.anchor[2]) * kp;
+        xr.heading += wrap_pi(want - xr.heading) * kh;
+    }
+    float dist, height, sc, yaw;
+    {
+        std::lock_guard lk(cfg_lock);
+        dist = cfg.table_distance, height = cfg.table_height, sc = cfg.table_scale, yaw = cfg.table_yaw;
+    }
+    const double s = sc / 1000.0;
+    M4 r = mul(rot_y(xr.user_yaw + yaw * kPi / 180), rot_y(xr.heading));
+    if (rotation) *rotation = r;
+    return mul(translate(0, height, -dist),
+               mul(r, mul(scale(s, s, s), translate(-xr.anchor[0], -xr.anchor[1], -xr.anchor[2]))));
+}
+
+void save_png(SDL_GPUTransferBuffer *tb, const std::string &file) {
+    auto *px = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(xr.dev, tb, false));
+    if (!px) return;
+    SDL_Surface *s = SDL_CreateSurfaceFrom(int(xr.w), int(xr.h), SDL_PIXELFORMAT_ABGR8888, px, int(xr.w * 4));
+    if (s && SDL_SavePNG(s, file.c_str())) LOG("[vr-dump] wrote %s", file.c_str());
+    if (s) SDL_DestroySurface(s);
+    SDL_UnmapGPUTransferBuffer(xr.dev, tb);
+}
+
+// one fresh pair of eyes, for display time `when`; fills xr.views
+bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char *dump) {
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    if (synthetic) {
+        synthetic_views(views);
+    } else {
+        XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+        li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        li.displayTime = when;
+        li.space = xr.play;
+        XrViewState vs{XR_TYPE_VIEW_STATE};
+        uint32_t n = 2;
+        if (XR_FAILED(xrLocateViews(xr.session, &li, &vs, 2, &n, views)) || n != 2 ||
+            !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+            return false;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            for (int e = 0; e < 2; e++)
+                LOG("[openxr] eye %d fov L %.3f R %.3f U %.3f D %.3f, at %.4f %.4f %.4f", e, double(views[e].fov.angleLeft),
+                    double(views[e].fov.angleRight), double(views[e].fov.angleUp), double(views[e].fov.angleDown),
+                    double(views[e].pose.position.x), double(views[e].pose.position.y), double(views[e].pose.position.z));
+        }
+    }
+    (void)fs;
+    const double t0 = now_s();
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(xr.dev);
+    if (!cmd) return false;
+    pica::gpu::vr_live_lock(true);
+    const pica::gpu::VrLiveInfo info = pica::gpu::vr_live_begin(cmd);
+    // a course frame is one with the table's world draws; anything else (menus, the map, the title)
+    // goes on a flat panel in front of you
+    const bool course_now = info.valid && info.have_camera && info.world >= 20;
+    if (info.serial != xr.anchor_serial) {
+        xr.anchor_serial = info.serial;
+        xr.course_frames = course_now ? xr.course_frames + 1 : 0;
+        xr.flat_frames = course_now ? 0 : xr.flat_frames + 1;
+        if (!xr.course && xr.course_frames >= 3) {
+            xr.course = true, xr.anchored = false;
+            if (xr.course_since < 0) xr.course_since = now_s();
+            LOG("[vr] table view (course)");
+        }
+        if (xr.course && xr.flat_frames >= 10) xr.course = false, LOG("[vr] flat panel (menus and anything else)");
+    }
+    M4 rot;
+    M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
+    float t_dist, t_height, t_size, t_depth, t_ceiling;
+    int t_edge;
+    {
+        std::lock_guard lk(cfg_lock);
+        t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
+        t_ceiling = cfg.table_ceiling, t_edge = cfg.table_edge;
+    }
+    if (dump && std::strstr(dump, "noedge")) t_edge = 0; // diagnostic views of the whole level
+    // the table's sides and floor as play-space planes (inside >= 0), then in world space
+    double edges[24] = {};
+    {
+        const double half = t_size / 2, cz = -t_dist, fy = t_height - t_depth, cy = t_height + t_ceiling;
+        const double rows[6][4] = {{1, 0, 0, half}, {-1, 0, 0, half}, {0, 0, 1, half - cz}, {0, 0, -1, half + cz},
+                                   {0, 1, 0, -fy}, {0, -1, 0, cy}};
+        for (int r = 0; r < 6; r++)
+            for (int c = 0; c < 4; c++) {
+                double v = 0;
+                for (int k = 0; k < 4; k++) v += rows[r][k] * table.m[k * 4 + c];
+                edges[r * 4 + c] = v;
+            }
+    }
+    uint32_t idx[2] = {};
+    for (int e = 0; e < 2; e++) {
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        with_queue([&] { xrAcquireSwapchainImage(xr.eyes[e].chain, &ai, &idx[e]); });
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wi.timeout = XR_INFINITE_DURATION;
+        xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
+    }
+    SDL_GPUTransferBuffer *dumps[2] = {};
+    struct PartDump {
+        std::string name;
+        SDL_GPUTransferBuffer *tb;
+        SDL_GPUTexture *tex;
+    };
+    std::vector<PartDump> part_dumps;
+    int lw = 0, lh = 0, bw = 0, bh = 0;
+    SDL_GPUTexture *top = pica::gpu::vr_live_lcd(true, &lw, &lh);
+    SDL_GPUTexture *bottom = xr.course ? nullptr : pica::gpu::vr_live_lcd(false, &bw, &bh);
+    // the sky colour wherever the dome doesn't reach: the game's own, from the top of its view
+    if (xr.course && top) pica::gpu::vr_live_sky_fill(cmd, top, 0.005f); // about 2 s to follow
+    bool overlay_pass = false;
+    auto draw_eye = [&](const XrView &view, SDL_GPUTexture *target, int e) {
+        const M4 p = projection(view.fov, NEAR_M, FAR_M);
+        const M4 v = view_of(view.pose);
+        const M4 pv = mul(p, v);
+        M4 world = mul(pv, table);
+        M4 sky = mul(p, mul(rotation_only(v), mul(rot, scale(SKY_M / 83300.0, SKY_M / 83300.0, SKY_M / 83300.0))));
+        pica::gpu::VrPanel panels[8];
+        int np = 0;
+        if (xr.course && t_edge) {
+            // the table's base: a plain slab whose top is the level's floor cut, a rim wider than the cut
+            const double side = t_size + 0.03, fy = t_height - t_depth, slab = 0.05, cz = -t_dist;
+            auto solid = [&](const M4 &model, float shade) {
+                to_float(mul(pv, model), panels[np].mvp);
+                panels[np].solid = true;
+                const float base[3] = {0.20f, 0.14f, 0.10f};
+                for (int c = 0; c < 3; c++) panels[np].color[c] = base[c] * shade;
+                panels[np].color[3] = 1;
+                np++;
+            };
+            solid(mul(translate(0, fy, cz), mul(rot_x(-kPi / 2), scale(side, side, 1))), 1.0f);
+            for (int k = 0; k < 4; k++) {
+                const double a = k * kPi / 2;
+                M4 at = mul(translate(0, fy - slab / 2, cz), mul(rot_y(a), translate(0, 0, side / 2)));
+                solid(mul(at, scale(side, slab, 1)), k == 0 ? 0.75f : 0.55f);
+            }
+        }
+        SDL_GPUTexture *hud = cfg.hud_panel == 2 ? info.hud_tex : cfg.hud_panel == 1 ? top : nullptr;
+        const uint32_t hud_w = cfg.hud_panel == 2 ? info.hud_w : uint32_t(lw), hud_h = cfg.hud_panel == 2 ? info.hud_h : uint32_t(lh);
+        if (xr.course && hud && hud_w) {
+            // a small panel standing at the table's far edge, turned to face you, tilted back a little
+            // a small screen standing on the far edge's rim, leaning back to face the seated head
+            const double pw = 0.24, ph = pw * hud_h / hud_w, lean = 0.46;
+            double cx = 0, cz = -t_dist - t_size / 2 - 0.025, cy = t_height + 0.005 + ph / 2 * std::cos(lean);
+            double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
+            M4 model = mul(translate(cx, cy, cz - ph / 2 * std::sin(lean)),
+                           mul(rot_y(-face), mul(rot_x(-lean), scale(pw, ph, 1))));
+            to_float(mul(pv, model), panels[np].mvp);
+            panels[np].tex = hud;
+            panels[np].min_alpha = cfg.hud_panel == 2 ? 0.55f : 1.0f;
+            panels[np].premultiplied = true;
+            np++;
+        } else if (!xr.course && top) {
+            // the top screen at 1.8 m, about 43 degrees wide, the lower screen under it
+            const double tw = 1.4, th = tw * double(lh) / double(lw);
+            to_float(mul(pv, mul(translate(0, 0.32, -1.8), scale(tw, th, 1))), panels[np].mvp);
+            panels[np].tex = top, panels[np].min_alpha = 1, np++;
+            if (bottom && bw) {
+                const double bwm = tw * 320.0 / 400.0, bhm = bwm * double(bh) / double(bw);
+                to_float(mul(pv, mul(translate(0, 0.32 - th / 2 - 0.03 - bhm / 2, -1.8), scale(bwm, bhm, 1))),
+                         panels[np].mvp);
+                panels[np].tex = bottom, panels[np].min_alpha = 1, np++;
+            }
+        }
+        static const float flat_clear[4] = {0.05f, 0.05f, 0.06f, 1};
+        pica::gpu::vr_live_eye(cmd, target, xr.eyes[e].depth, xr.w, xr.h, xr.course ? world.m : nullptr, sky.m,
+                               xr.course ? info.clear : flat_clear, panels, np,
+                               xr.course && t_edge ? edges : nullptr, overlay_pass);
+    };
+    for (int e = 0; e < 2; e++) {
+        draw_eye(views[e], xr.eyes[e].images[idx[e]], e);
+        auto &pv_out = xr.views[e];
+        pv_out = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        pv_out.pose = views[e].pose;
+        pv_out.fov = views[e].fov;
+        pv_out.subImage.swapchain = xr.eyes[e].chain;
+        pv_out.subImage.imageRect = {{0, 0}, {int32_t(xr.w), int32_t(xr.h)}};
+    }
+    if (dump) {
+        // the dumps: both eyes again from the synthetic head into textures of their own, so the
+        // headset never shows a synthetic view (diagnostic frames only)
+        XrView dv[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+        synthetic_views(dv);
+        for (int e = 0; e < 2; e++) {
+            static SDL_GPUTexture *off[2] = {};
+            if (!off[e]) off[e] = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
+            draw_eye(dv[e], off[e], e);
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr.w * xr.h * 4, 0};
+            dumps[e] = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureRegion src{};
+            src.texture = off[e], src.w = xr.w, src.h = xr.h, src.d = 1;
+            SDL_GPUTextureTransferInfo dst{dumps[e], 0, xr.w, xr.h};
+            SDL_DownloadFromGPUTexture(cp, &src, &dst);
+            SDL_EndGPUCopyPass(cp);
+        }
+        if (!xr.described) {
+            // left-eye pictures of parts of the frame (what each rule took), first dump only
+            struct Part {
+                std::string name;
+                int mask, draw;
+                bool translucent, overlay;
+            };
+            std::vector<Part> parts = {{"overlay", -1, -1, false, true}, {"sky", 1 << 1, -1, false, false},
+                                       {"backdrop", 1 << 5, -1, false, false}, {"translucent", 1, -1, true, false}};
+            for (int i : pica::gpu::vr_live_translucent())
+                if (parts.size() < 24) parts.push_back({"draw" + std::to_string(i), 1, i, false, false});
+            for (auto &pt : parts) {
+                SDL_GPUTexture *t = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
+                overlay_pass = pt.overlay;
+                pica::gpu::vr_live_debug(pt.mask, pt.draw, pt.translucent);
+                draw_eye(dv[0], t, 0);
+                pica::gpu::vr_live_debug(-1, -1, false);
+                overlay_pass = false;
+                SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr.w * xr.h * 4, 0};
+                SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+                SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+                SDL_GPUTextureRegion src{};
+                src.texture = t, src.w = xr.w, src.h = xr.h, src.d = 1;
+                SDL_GPUTextureTransferInfo dst{tb, 0, xr.w, xr.h};
+                SDL_DownloadFromGPUTexture(cp, &src, &dst);
+                SDL_EndGPUCopyPass(cp);
+                part_dumps.push_back({pt.name, tb, t});
+            }
+        }
+    }
+    const double t1 = now_s();
+    // everything that writes the images is on the queue before they go back
+    SDL_GPUFence *fence = dump ? SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) : nullptr;
+    if (!dump) SDL_SubmitGPUCommandBuffer(cmd);
+    pica::gpu::vr_live_end();
+    pica::gpu::vr_live_lock(false);
+    for (int e = 0; e < 2; e++) {
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        with_queue([&] { xrReleaseSwapchainImage(xr.eyes[e].chain, &ri); });
+    }
+    const double t2 = now_s();
+    xr.sum_record += t1 - t0, xr.sum_submit += t2 - t1, xr.max_record = std::max(xr.max_record, t1 - t0);
+    if (fence) {
+        // diagnostics only: wait for this frame and save both eyes
+        SDL_WaitForGPUFences(xr.dev, true, &fence, 1);
+        SDL_ReleaseGPUFence(xr.dev, fence);
+        for (int e = 0; e < 2; e++) {
+            save_png(dumps[e], xr.dump_dir + "/" + dump + "_eye" + std::to_string(e) + ".png");
+            SDL_ReleaseGPUTransferBuffer(xr.dev, dumps[e]);
+        }
+        for (auto &pd : part_dumps) {
+            save_png(pd.tb, xr.dump_dir + "/" + dump + "_" + pd.name + ".png");
+            SDL_ReleaseGPUTransferBuffer(xr.dev, pd.tb);
+            SDL_ReleaseGPUTexture(xr.dev, pd.tex);
+        }
+        LOG("[vr-dump] %s: course %d, frame %llu, %d world (%d cached), %d sky, %d hud draws, anchor %.0f %.0f %.0f "
+            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay and %d backdrop draws left out",
+            dump, int(xr.course), (unsigned long long)info.serial, info.world, info.cached, info.sky, info.hud,
+            xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
+            double(xr.diag_pos[0]),
+            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
+        if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
+    }
+    return true;
+}
+
+void perf_line(double t, const XrFrameState &fs) {
+    const double span = t - xr.perf_since;
+    if (span < 10) return;
+    const uint64_t pub = 0;
+    (void)pub;
+    const double n = xr.perf_fresh ? double(xr.perf_fresh) : 1;
+    char line[512];
+    std::snprintf(line, sizeof line,
+                  "[vr-perf] fps=%.1f eyes=%.1f missed=%llu cpu=%.2fms wait=%.2f record=%.2f (max %.2f) submit=%.2f "
+                  "period=%.2fms eye=%ux%u eye_rate=%d state=%d%s course=%d",
+                  xr.perf_display / span, xr.perf_fresh / span, (unsigned long long)xr.perf_missed,
+                  xr.sum_frame_cpu / double(std::max<uint64_t>(1, xr.perf_display)) * 1e3,
+                  xr.sum_wait / double(std::max<uint64_t>(1, xr.perf_display)) * 1e3, xr.sum_record / n * 1e3,
+                  xr.max_record * 1e3, xr.sum_submit / n * 1e3, double(fs.predictedDisplayPeriod) * 1e-6, xr.w, xr.h,
+                  cfg.eye_rate, int(xr.state), fs.shouldRender ? "" : (xr.force ? " standby forced" : " standby"),
+                  int(xr.course));
+    LOG("%s %s", line, pica::gpu::vr_live_stats().c_str());
+    xr.perf_since = t;
+    xr.perf_display = xr.perf_fresh = xr.perf_missed = 0;
+    xr.sum_wait = xr.sum_record = xr.sum_submit = xr.sum_frame_cpu = xr.max_record = 0;
+}
+
+void shutdown_xr() {
+    for (auto &e : xr.eyes)
+        if (e.chain) xrDestroySwapchain(e.chain), e.chain = XR_NULL_HANDLE;
+    if (xr.set) xrDestroyActionSet(xr.set), xr.set = XR_NULL_HANDLE;
+    if (xr.play) xrDestroySpace(xr.play), xr.play = XR_NULL_HANDLE;
+    if (xr.view) xrDestroySpace(xr.view), xr.view = XR_NULL_HANDLE;
+    if (xr.session) xrDestroySession(xr.session), xr.session = XR_NULL_HANDLE;
+    if (xr.instance) xrDestroyInstance(xr.instance), xr.instance = XR_NULL_HANDLE;
+    LOG("[openxr] shut down");
+}
+
+void loop() {
+    xr.started = xr.perf_since = now_s();
+    bool requested_exit = false;
+    double quit_at = 0;
+    while (true) {
+        poll_events();
+        if (xr.quit && !requested_exit) {
+            requested_exit = true, quit_at = now_s();
+            if (xr.running) xrRequestExitSession(xr.session);
+        }
+        if (requested_exit && (!xr.running || now_s() - quit_at > 2)) break;
+        if (!xr.running) {
+            SDL_Delay(10);
+            continue;
+        }
+        const double t_start = now_s(), cpu0 = thread_s();
+        XrFrameState fs{XR_TYPE_FRAME_STATE};
+        if (!ok(xrWaitFrame(xr.session, nullptr, &fs), "xrWaitFrame")) {
+            SDL_Delay(5);
+            continue;
+        }
+        const double t_waited = now_s();
+        bool begun = false;
+        with_queue([&] { begun = ok(xrBeginFrame(xr.session, nullptr), "xrBeginFrame"); });
+        if (!begun) continue;
+        if (xr.last_display_time && fs.predictedDisplayPeriod > 0) {
+            double steps = double(fs.predictedDisplayTime - xr.last_display_time) / double(fs.predictedDisplayPeriod);
+            xr.perf_missed += uint64_t(std::max(0L, std::lround(steps) - 1));
+        }
+        xr.last_display_time = fs.predictedDisplayTime;
+        const double t = now_s();
+        sync_actions(std::clamp(t - xr.last_cpu, 0.0, 0.1));
+        xr.last_cpu = t;
+        // recentre: once the headset is really in view (0.4 s of focus), and on a View hold
+        if (xr.recentre_pending && fs.shouldRender && xr.focused_since > 0 && t - xr.focused_since > 0.4) {
+            xr.recentre_pending = false;
+            recentre(fs.predictedDisplayTime);
+        }
+        if (cfg_dirty_at > 0 && t - cfg_dirty_at > 1.0) {
+            std::lock_guard lk(cfg_lock);
+            cfg_dirty_at = 0;
+            save_settings();
+        }
+        if (xr.force && (xr.perf_display % 30) == 0) {
+            std::error_code ec;
+            const bool was = xr.forcing;
+            xr.forcing = xr.force_file.empty() || std::filesystem::exists(xr.force_file, ec);
+            if (was != xr.forcing) LOG("[vr] forced render %s", xr.forcing ? "on" : "off");
+        }
+        const bool synthetic = !fs.shouldRender && xr.forcing;
+        const bool render = fs.shouldRender || xr.forcing;
+        // the synthetic head's schedule (diagnostic runs, standby only)
+        const char *dump = nullptr;
+        if (render)
+            for (auto &d : xr.diag)
+                if (!d.done && xr.course_since > 0 && t - xr.course_since >= d.at) {
+                    xr.diag_yaw = d.yaw, xr.diag_pitch = d.pitch, xr.diag_pos[0] = d.x, xr.diag_pos[1] = d.y,
+                    xr.diag_pos[2] = d.z;
+                    if (t - xr.course_since >= d.at + 0.5 && !xr.dump_dir.empty()) d.done = true, dump = d.name.c_str();
+                    break;
+                }
+        XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        bool submit = false;
+        if (render) {
+            xr.frame_index++;
+            const int every = cfg.eye_rate == 60 && fs.predictedDisplayPeriod < 10'000'000 ? 2 : 1;
+            const bool fresh = !xr.have_layer || every == 1 || xr.frame_index % uint64_t(every) == 0 || dump;
+            if (fresh) {
+                // shown for `every` frames: draw for the middle of them
+                XrTime when = fs.predictedDisplayTime + (every - 1) * fs.predictedDisplayPeriod / 2;
+                if (render_eyes(fs, when, synthetic, dump)) xr.have_layer = true, xr.perf_fresh++;
+            }
+            if (xr.have_layer) {
+                layer.space = xr.play;
+                layer.viewCount = 2;
+                layer.views = xr.views;
+                submit = true;
+            }
+        } else {
+            xr.have_layer = false;
+        }
+        const XrCompositionLayerBaseHeader *layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
+        XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+        ei.displayTime = fs.predictedDisplayTime;
+        ei.environmentBlendMode = xr.blend;
+        ei.layerCount = submit ? 1 : 0;
+        ei.layers = submit ? layers : nullptr;
+        with_queue([&] { ok(xrEndFrame(xr.session, &ei), "xrEndFrame"); });
+        xr.perf_display++;
+        xr.sum_wait += t_waited - t_start;
+        xr.sum_frame_cpu += thread_s() - cpu0;
+        perf_line(now_s(), fs);
+    }
+    shutdown_xr();
+    LOG("[vr] exiting");
+    std::fflush(stdout), std::fflush(stderr);
+    std::_Exit(0);
+}
+
+void on_term(int) { xr.quit = true; }
+
+} // namespace
+
+void xr_before_device() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (std::strcmp(env_or("SM3DL_VR_XR", "1"), "0") == 0) return;
+    load_settings();
+    if (!create_instance()) {
+        if (xr.instance) xrDestroyInstance(xr.instance), xr.instance = XR_NULL_HANDLE;
+        LOG("[openxr] no headset; the game runs flat");
+        return;
+    }
+    static const SM3DL_VulkanXRHooks hooks{nullptr, hook_instance, hook_physical, hook_device};
+    SM3DL_SetVulkanXRHooks(&hooks);
+}
+
+void xr_start(SDL_GPUDevice *device) {
+    SM3DL_SetVulkanXRHooks(nullptr);
+    if (!xr.instance || xr.thread.joinable()) return;
+    xr.dev = device;
+    xr.force = std::atoi(env_or("SM3DL_VR_FORCE_RENDER", "0")) != 0;
+    xr.dump_dir = env_or("SM3DL_VR_DUMP_DIR", "");
+    xr.force_file = env_or("SM3DL_VR_FORCE_FILE", "");
+    if (const char *e = std::getenv("SM3DL_VR_DIAG_VIEWS")) {
+        std::string list = e;
+        std::replace(list.begin(), list.end(), ',', ';'); // either separates the views
+        std::stringstream ss(list);
+        std::string item;
+        while (std::getline(ss, item, ';')) {
+            DiagView d{};
+            char name[64] = {};
+            // <seconds>:<yaw>:<pitch>:<x>:<y>:<z>:<name>, or without the pitch (level)
+            if (std::sscanf(item.c_str(), "%lf:%f:%f:%f:%f:%f:%63s", &d.at, &d.yaw, &d.pitch, &d.x, &d.y, &d.z, name) == 7 ||
+                (d.pitch = 0, std::sscanf(item.c_str(), "%lf:%f:%f:%f:%f:%63s", &d.at, &d.yaw, &d.x, &d.y, &d.z, name) == 6))
+                d.name = name, xr.diag.push_back(d);
+        }
+    }
+    if (!create_session() || !create_swapchains()) {
+        LOG("[openxr] the headset didn't start; the game runs flat");
+        shutdown_xr();
+        return;
+    }
+    create_actions();
+    pica::gpu::vr_live_enable(true);
+    xr.active = true;
+    if (xr.force) LOG("[vr] forced render (diagnostic run): eyes in standby from a synthetic seated head, the game keeps running");
+    std::signal(SIGTERM, on_term);
+    xr.thread = std::thread(loop);
+    xr.thread.detach();
+}
+
+bool xr_input(frontend::Input &in) {
+    if (!xr.active) return false;
+    std::lock_guard lk(xr.pad_lock);
+    in.buttons |= xr.pad.buttons;
+    if (std::hypot(xr.pad.lx, xr.pad.ly) > 0.2f) {
+        in.circle_x = int16_t(std::clamp(xr.pad.lx, -1.0f, 1.0f) * 156);
+        in.circle_y = int16_t(std::clamp(xr.pad.ly, -1.0f, 1.0f) * 156);
+    }
+    const bool reserve = xr.pad.reserve;
+    xr.pad.reserve = false;
+    return reserve;
+}
+
+int xr_game_frames() { return xr.active ? cfg.game_frames : 60; }
+
+void xr_hold_game() {
+    if (!xr.active || xr.force) return;
+    // standby, the system menu or not started yet: the game waits here (and so does its logic)
+    static bool held = false;
+    while (xr.active && !xr.quit && xr.state != XR_SESSION_STATE_FOCUSED) {
+        if (!held) held = true, LOG("[vr] the game waits while the headset isn't in use (state %d)", int(xr.state));
+        SDL_Delay(5);
+    }
+    if (held) held = false, LOG("[vr] the game runs again");
+}
+
+#endif
+
+} // namespace sm3dl_vr

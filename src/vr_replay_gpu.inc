@@ -18,6 +18,20 @@
 //   draw <draw index> <f|r|x> <mat id>   f: as the game drew it, r: raw + matrix + GPU cull, x: skip
 //   end
 
+// the live headset replay (vr_live_gpu.inc, at the end of this file)
+namespace vrc {
+struct CDraw;
+}
+void vrl_note_key(const PipelineKey &k);
+void vrl_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2);
+void vrl_end_draw(bool pushed);
+void vrl_before_draws(SDL_GPUCommandBuffer *cmd);
+void vrl_cached(const DrawRec &r, const vrc::CDraw &c, Surface *color);
+void vrl_release_buffer(SDL_GPUBuffer *b);
+void vrl_release_texture(SDL_GPUTexture *t);
+void vrl_fill(Surface *s, uint32_t value, uint32_t control);
+void vrl_transfer(Surface *src, bool top, bool right_eye);
+
 namespace vr {
 
 struct Draw {
@@ -455,6 +469,10 @@ void replay(const Job &job) {
             struct {
                 float depth[4];
                 float eye[16];
+                float opts[4];
+                float box[16]; // no table edges here: zero rows cut nothing
+                float floor_plane[4];
+                float ceiling_plane[4];
             } u{};
             std::memcpy(u.depth, d.rec.depth_map, sizeof u.depth);
             auto mt = job.mats.find(m->second.second);
@@ -510,6 +528,7 @@ bool vr_capture_active() { return vr::capturing; }
 
 // begin_draw, once the pipeline is known: the start of a captured draw
 void vr_note_key(const PipelineKey &k) {
+    vrl_note_key(k);
     vr::building_valid = false;
     if (!vr::capturing) return;
     vr::Draw &d = vr::building;
@@ -539,6 +558,7 @@ void vr_note_input_impl(const float *in16x4, const float *out) {
 }
 
 void vr_raw_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2) {
+    vrl_triangle(v0, v1, v2);
     if (!vr::building_valid) return;
     vr::building.raw.push_back(vr::raw_vertex(v0));
     vr::building.raw.push_back(vr::raw_vertex(v1));
@@ -546,6 +566,7 @@ void vr_raw_triangle(const Vertex &v0, const Vertex &v1, const Vertex &v2) {
 }
 
 void vr_end_draw(bool pushed) {
+    vrl_end_draw(pushed);
     if (!vr::building_valid) return;
     vr::building_valid = false;
     vr::Draw &d = vr::building;
@@ -562,6 +583,7 @@ void vr_end_draw(bool pushed) {
 // flush, after uploads and before the batch's draws: the vertices as drawn, and copies of
 // targets the capture touches for the first time
 void vr_before_draws(SDL_GPUCommandBuffer *cmd) {
+    vrl_before_draws(cmd);
     if (!vr::capturing && vr::draws.empty()) return;
     // a batch can hold several versions of the tables (one texture each, DrawRec::lut)
     std::vector<std::pair<SDL_GPUTexture *, SDL_GPUTexture *>> copies; // the batch's -> the capture's
@@ -598,6 +620,7 @@ void vr_before_draws(SDL_GPUCommandBuffer *cmd) {
 }
 
 void vr_fill(Surface *s, uint32_t value, uint32_t control) {
+    vrl_fill(s, value, control);
     if (!vr::capturing) return;
     vr::Event e{1};
     e.surface = s;
@@ -618,6 +641,7 @@ void vr_fill(Surface *s, uint32_t value, uint32_t control) {
 
 // display_transfer, after its flush: the game's own image, and the capture's start and end
 void vr_transfer(Surface *src, bool top, bool right_eye) {
+    vrl_transfer(src, top, right_eye);
     vr::init();
     if (!vr::enabled || !src) return;
     if (!vr::capturing) {
@@ -671,6 +695,8 @@ struct Insert {
 struct Walk {
     uint64_t gen = 0;
     float view[12] = {};
+    float pau[9] = {}; // the camera's position, target and up (the table's anchor)
+    bool pau_ok = false;
     std::vector<Span> spans;
     std::vector<Insert> ins;
     uint32_t lo = ~0u, hi = 0;
@@ -826,8 +852,8 @@ bool find(uint32_t w, Walk *&walk, const Span *&span) {
 
 void release(Entry &e) {
     for (CDraw &d : e.draws) {
-        if (d.vbuf) SDL_ReleaseGPUBuffer(dev, d.vbuf);
-        if (d.lut) SDL_ReleaseGPUTexture(dev, d.lut);
+        if (d.vbuf) vrl_release_buffer(d.vbuf);
+        if (d.lut) vrl_release_texture(d.lut);
     }
     e.draws.clear();
 }
@@ -846,8 +872,8 @@ void vr_cache_run(bool start) {
         vrc::graveyard.clear();
         for (auto &[a, w] : vrc::woken)
             for (auto &d : w.e.draws) {
-                if (d.vbuf) SDL_ReleaseGPUBuffer(dev, d.vbuf), d.vbuf = nullptr;
-                if (d.lut) SDL_ReleaseGPUTexture(dev, d.lut), d.lut = nullptr;
+                if (d.vbuf) vrl_release_buffer(d.vbuf), d.vbuf = nullptr;
+                if (d.lut) vrl_release_texture(d.lut), d.lut = nullptr;
             }
         return;
     }
@@ -1183,6 +1209,7 @@ void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface
         vrc::mat_mul(d.refit, m, r.vr_eye);
         batch.push_back(r);
         vrc::stats.inserted_draws++;
+        vrl_cached(r, d, color);
         if (vr::capturing) { // the capture keeps it as a raw draw already moved to this camera
             vr::Draw c{};
             c.rec = r;
@@ -1271,11 +1298,12 @@ void vr_cache_log_impl(uint32_t tick) {
 }
 
 // the game side's calls (src/vr_camera.cpp), from the draw walk
-void vr_cache_walk_impl(const float view[12]) {
+void vr_cache_walk_impl(const float view[12], const float pau[9]) {
     std::lock_guard lk(vrc::lock);
     vrc::Walk w;
     w.gen = ++vrc::gen;
     std::memcpy(w.view, view, sizeof w.view);
+    if (pau) std::memcpy(w.pau, pau, sizeof w.pau), w.pau_ok = true;
     vrc::walks.push_back(std::move(w));
     if (vrc::walks.size() > 2) vrc::walks.pop_front();
 }
@@ -1320,3 +1348,5 @@ void vr_cache_drop_impl(uint32_t actor, bool woke) {
     else vrc::graveyard.push_back(std::move(it->second));
     vrc::entries.erase(it);
 }
+
+#include "vr_live_gpu.inc"

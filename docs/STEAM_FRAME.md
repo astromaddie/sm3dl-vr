@@ -293,3 +293,25 @@ To reach 30 Hz logic with the 60 fps patch on, the command thread has to do the 
 3. If both fall short, render the game at 30 guest frames a second on the Frame (logic is 30 Hz anyway) and let the VR side interpolate, which halves the shading work.
 
 I don't think a NEON-tuned interpreter alone closes a 2.5x gap, since `run_shader` already does its arithmetic in NEON. I haven't split its time between decode, dispatch and maths yet (`perf annotate` on `run_shader` would).
+
+## The VR build on the Frame (2026-11-24)
+
+The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built with `SM3DL_FRAME_VR=1 tools/steam_frame/build.sh` and installed with `FRAME_TITLE=SM3DLFrameVR tools/steam_frame/frame.sh install <package>`. Set its per-app rate to 90 before launch with `frame.sh refresh 90`. It draws both eyes every frame at 1,728 square. The table, its keys, the control map and the wear test are in VR_ARCHITECTURE.md (Eye budget decision and section 11).
+
+1-1 on the Frame with 4343691, forced eyes from a synthetic seated head (nobody wearing it), 10 s windows:
+
+| Eye size | Where | fps | Missed | GPU per eye | CPU record |
+|---|---|---|---|---|---|
+| 1,120 | standing | 90.0 | 0 | 1.37 ms | 2.37 ms (max 8.8) |
+| 1,120 | running | 90.0 | 0 | 1.34 ms | 2.34 ms (max 4.7) |
+| 1,728 | standing | 90.0 | 0 | 2.00 ms | 2.30 ms (max 6.2) |
+| 1,728 | running, leaning in | 90.0 | 0 | 2.00 ms | 2.32 ms (max 5.7) |
+
+Frames are missed in the windows with an eye dump (each one waits on a fence) and while the replay builds its first pipelines, about 85 ms each on a worker.
+
+In VR the game draws 30 frames a second (`game_frames`), which holds 29.9 logic updates a second standing and running in 1-1 with the eyes at 1728 and 90 Hz. Drawing all 60 left it at 20 to 28, slow motion; the measurements and how the skip works are in VR_ARCHITECTURE.md (Game frames in VR).
+
+Two things from the first build's profile:
+
+- Upload. Each new guest frame's vertices go up once, about 9 MB, so at 60 guest frames that's about 550 to 700 MB a second whatever the headset rate (the `upload=` field counts 10 s). It's the raw triangles before the CPU cull at 96 bytes a vertex, which the eyes need for their own culling. The upload now reuses one cycled transfer buffer instead of making a 9 MB one per frame. Shrinking it further means a smaller vertex format for the replay, which I've left.
+- `__kernel_clock_gettime` at 16% of the process. perf's call graph puts all of it in the vertex lanes' spin: `sm3dl_spin_wait` reads `steady_clock` every 32 spins for up to 50 us before a lane sleeps (`SM3DL_VERTEX_SPIN_US`). It's time spent waiting, not work, and it's the flat build's tuned setting, so I've left it. If the headset thread ever gets short of CPU, a shorter spin is the first thing to try.
