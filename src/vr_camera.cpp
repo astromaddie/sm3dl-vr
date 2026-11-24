@@ -75,7 +75,9 @@ void f_0033013c_orig(Ctx *ctx);
 void f_00330134_orig(Ctx *ctx);
 void f_00250f94_orig(Ctx *ctx); // ask for an actor's draw to be disconnected
 void f_00250f7c_orig(Ctx *ctx); // ask for it to be connected again
-void f_0032fcec_orig(Ctx *ctx); // draw an actor's models (r0 its draw object)
+void f_0032fcec_orig(Ctx *ctx); // draw a class's instances (r0 its draw object)
+void f_00190f58_orig(Ctx *ctx); // draw one shape (r0) of one model (r1)
+void f_00335704_orig(Ctx *ctx); // a single-instance draw object's draw (r0)
 }
 
 namespace pica::gpu { // the frozen-actor cache, src/vr_replay_gpu.inc
@@ -96,6 +98,8 @@ namespace sm3dl_vr {
 void xr_hold_game(); // src/vr_xr.cpp: returns once the game may run (the headset isn't in standby)
 int xr_game_frames(); // src/vr_xr.cpp: 30 or 60 guest frames drawn a second while the headset is on
 }
+
+static std::string actor_name(uint32_t actor);
 
 namespace sm3dl_vr {
 namespace {
@@ -137,11 +141,26 @@ struct Frozen {
     struct Kept {
         uint32_t actor, froze, next_check; // the walks it froze in and gets drawn live again for a check
         bool live_logged = false;
+        uint32_t walk = ~0u; // the walk `cached` and `check` were decided for (all its shapes go the same way)
+        bool cached = false, check = false;
     };
-    std::unordered_map<uint32_t, Kept> by_draw; // by draw object
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> woke;    // draw object: actor, walk it woke in
+    // A draw object (actor+0x18, then +0x18) belongs to the actor's class, not the actor: one
+    // 0x32fcec call draws every connected instance of the class (32 BlockBrickCoins, 20
+    // BlockQuestionCoins, all the coins and Goombas). Each instance is its own model, the first word
+    // of its entries in the draw object's lists, and 0x190f58 draws one shape of one model. So the
+    // cache works per model: a kept actor's model is looked up once, and its shapes are the ones
+    // skipped and kept.
+    std::unordered_map<uint32_t, Kept> by_model;
+    std::vector<uint32_t> unmapped;                                      // kept actors with no model found yet
+    // A kept actor with no model in a class list, whose draw object serves one instance only (capacity
+    // 1 at +0x24): its whole 0x32fcec call is its own, so the call is what gets kept and skipped.
+    std::unordered_map<uint32_t, Kept> by_draw;
+    uint32_t by_draw_seen = 0; // of them, how many the walk has drawn through 0x32fcec
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> woke;    // model: actor, walk it woke in
     uint32_t dropped = 0, reconnects_dropped = 0, other = 0;
-    uint32_t walks = 0, cached_skips = 0, live_draws = 0, mapped_walk = ~0u;
+    uint32_t walks = 0, cached_skips = 0, live_draws = 0, mapped_walk = ~0u, no_model = 0;
+    uint32_t scene_camera = 0, scene = 0;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> kept_info; // actor: its class (vtable), the scene it froze in
 } frozen;
 constexpr uint32_t CMD_WRITE = 0x003e2e30; // the game's command buffer write pointer
 // A cached actor is drawn live once now and then, and its draws checked against the cache: the
@@ -175,6 +194,7 @@ struct Script {
     int start_tick = 0;
     frontend::Input now{};
 } script;
+std::chrono::steady_clock::time_point script_t0;
 
 // the real camera while the capture camera is in place
 uint32_t swapped = 0;
@@ -420,8 +440,15 @@ void frozen_tick() {
             "%u other draw requests for kept actors",
             tick, frozen.kept.size(), frozen.dropped, frozen.reconnects_dropped, frozen.other);
     if (frozen.on && frozen.cache && tick % 300 == 0) {
-        LOG("vr: frozen cache tick %u: %u draws skipped for cached actors, %u drawn live, over %u walks", tick,
-            frozen.cached_skips, frozen.live_draws, frozen.walks);
+        LOG("vr: frozen cache tick %u: %u draws skipped for cached actors, %u drawn live, over %u walks; %zu kept, %zu by "
+            "model, %zu by their own draw object (%u of them drawn so far), %zu with neither",
+            tick, frozen.cached_skips, frozen.live_draws, frozen.walks, frozen.kept.size(), frozen.by_model.size(),
+            frozen.by_draw.size(), frozen.by_draw_seen, frozen.unmapped.size());
+        if (std::getenv("SM3DL_VR_DIAG_UNMAPPED")) {
+            std::string names;
+            for (uint32_t a : frozen.unmapped) names += " " + actor_name(a);
+            LOG("vr: no model:%s", names.c_str());
+        }
         pica::gpu::vr_cache_log(tick);
     }
 }
@@ -444,6 +471,7 @@ void script_tick() {
     if (cam && !known && !script.armed && !script.running) before.push_back(cam), known = true;
     if (script.armed && cam && !known) {
         script.armed = false, script.running = true, script.start_tick = int(tick);
+        script_t0 = std::chrono::steady_clock::now();
         LOG("vr: input script starts at tick %u (camera %08x)", tick, cam);
     }
     if (!script.running) return;
@@ -467,7 +495,10 @@ void script_tick() {
     if (std::find(capture_at.begin(), capture_at.end(), t) != capture_at.end()) capture_due = true; // at the draw
     if (!script.lines.empty() && t == script.lines.back().first + 1) {
         std::ofstream(script.path + ".done").put('\n');
-        LOG("vr: input script done at tick %u", tick);
+        // the course's wall time over the same ticks in every run: the fair speed comparison
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - script_t0).count();
+        LOG("vr: input script done at tick %u, %.2f s after it started (%.1f logic ticks a second)", tick, secs,
+            secs > 0 ? (tick - uint32_t(script.start_tick)) / secs : 0.0);
     }
     if (const char *dump = std::getenv("SM3DL_VR_DUMP"); dump && (t == 230 || t == 320 || t == 334)) {
         // the guest heap, for finding state by how it changes (uncommitted pages left zero)
@@ -492,6 +523,7 @@ frontend::Input hid_script_input() { return script.now; }
 using namespace sm3dl_vr;
 
 static std::string actor_name(uint32_t actor);
+static void frozen_scene(uint32_t cam);
 
 namespace sm3dl_vr {
 bool probe_on = false;
@@ -564,6 +596,7 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         }
         uint32_t cam = rd(ACTIVE);
         if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));
+        if (cam && frozen.on) frozen_scene(cam);
         if (cam) last_camera = cam;
         return;
     }
@@ -621,22 +654,96 @@ static uint32_t draw_object(uint32_t actor) {
     uint32_t info = rd(actor + 0x18);
     return info ? rd(info + 0x18) : 0;
 }
-static bool frozen_forget(uint32_t actor, bool woke = false) {
+static bool frozen_forget(uint32_t actor, bool woke = false);
+static bool frozen_stale(uint32_t actor);
+// every model of a class's draw object: the first word of each entry in its lists
+static void group_models(uint32_t d, std::vector<uint32_t> &out) {
+    out.clear();
+    for (uint32_t i = 0, n = rd(d + 0x28); d && i < n && i < 64; i++) {
+        uint32_t list = rd(rd(d + 0x2c) + 4 * i);
+        for (uint32_t j = 0, m = rd(list + 0xc); list && j < m && j < 256; j++)
+            if (uint32_t model = rd(rd(rd(list + 0x10) + 4 * j))) out.push_back(model);
+    }
+}
+// a kept actor's own model among its class's: the actor+0x14 block points at it (at +0x58 to
+// +0x6c in 1-1's classes), 0 if it isn't drawn yet
+static uint32_t actor_model(uint32_t actor) {
+    static std::vector<uint32_t> models;
+    group_models(draw_object(actor), models);
+    if (models.empty()) return 0;
+    uint32_t block = rd(actor + 0x14);
+    for (uint32_t off = 0; block && off < 0x100; off += 4)
+        if (uint32_t w = rd(block + off); w && std::find(models.begin(), models.end(), w) != models.end()) return w;
+    return 0;
+}
+// the actor's draw object when it can only ever draw that one actor: room for one instance
+// (+0x24), at most one model in its lists, and allocated with the actor's own draw info (+0x30)
+static uint32_t solo_draw(uint32_t actor) {
+    uint32_t info = rd(actor + 0x18), d = info ? rd(info + 0x18) : 0;
+    if (!d || d != info + 0x30 || rd(d + 0x24) != 1) return 0;
+    static std::vector<uint32_t> models;
+    group_models(d, models);
+    return models.size() <= 1 ? d : 0;
+}
+static void map_kept() {
+    for (size_t i = 0; i < frozen.unmapped.size();) {
+        uint32_t a = frozen.unmapped[i];
+        if (frozen_stale(a)) {
+            frozen_forget(a); // erases it from unmapped
+            continue;
+        }
+        uint32_t model = actor_model(a);
+        if (!model) {
+            if (uint32_t d = solo_draw(a); d && !frozen.by_draw.count(d)) {
+                frozen.by_draw[d] = {a, frozen.walks, frozen.walks + CHECK_FIRST};
+                frozen.unmapped.erase(frozen.unmapped.begin() + ptrdiff_t(i));
+                continue;
+            }
+            i++;
+            continue;
+        }
+        frozen.by_model[model] = {a, frozen.walks, frozen.walks + CHECK_FIRST};
+        frozen.unmapped.erase(frozen.unmapped.begin() + ptrdiff_t(i));
+    }
+}
+static bool frozen_forget(uint32_t actor, bool woke) {
     auto it = std::find(frozen.kept.begin(), frozen.kept.end(), actor);
     if (it == frozen.kept.end()) return false;
     frozen.kept.erase(it);
-    for (auto d = frozen.by_draw.begin(); d != frozen.by_draw.end(); ++d)
-        if (d->second.actor == actor) {
-            if (woke && frozen.cache) frozen.woke[d->first] = {actor, frozen.walks};
-            frozen.by_draw.erase(d);
-            break;
-        }
+    std::erase(frozen.unmapped, actor);
+    frozen.kept_info.erase(actor);
+    for (auto m = frozen.by_model.begin(); m != frozen.by_model.end();)
+        if (m->second.actor == actor) {
+            if (woke && frozen.cache) frozen.woke[m->first] = {actor, frozen.walks};
+            m = frozen.by_model.erase(m);
+        } else ++m;
+    for (auto m = frozen.by_draw.begin(); m != frozen.by_draw.end();)
+        if (m->second.actor == actor) {
+            if (woke && frozen.cache) frozen.woke[m->first] = {actor, frozen.walks};
+            m = frozen.by_draw.erase(m);
+        } else ++m;
     // it draws live from now on; when it woke, its next live draws get checked against the cache
     if (frozen.cache && woke && pica::gpu::vr_cache_state(actor) == 2)
         LOG("vr: cached actor %08x '%s' woke at course tick %d", actor, actor_name(actor).c_str(),
             script.running ? int(rd(TICKS)) - script.start_tick : -1);
     if (frozen.cache) pica::gpu::vr_cache_drop(actor, woke);
     return true;
+}
+// A new scene (the active camera changed). The kept list outlives the actors in it: a scene's
+// actors go without a draw request, and a new actor can take the address of an old one. Kept
+// actors from two scenes back are forgotten (a course's actors freeze while it loads, still under
+// the last scene's camera), and so is one whose address now holds another class.
+static void frozen_scene(uint32_t cam) {
+    if (cam == frozen.scene_camera) return;
+    frozen.scene_camera = cam, frozen.scene++;
+    for (uint32_t a : std::vector<uint32_t>(frozen.kept))
+        if (auto i = frozen.kept_info.find(a); i == frozen.kept_info.end() || i->second.second + 1 < frozen.scene)
+            frozen_forget(a);
+    frozen.woke.clear();
+}
+static bool frozen_stale(uint32_t actor) {
+    auto i = frozen.kept_info.find(actor);
+    return i == frozen.kept_info.end() || rd(actor) != i->second.first;
 }
 // the actor's name from its placement (actor+0x10), "" if there's none
 std::string actor_name(uint32_t actor) {
@@ -655,9 +762,12 @@ extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
         if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) frozen.kept.push_back(actor);
         // a fresh freeze, maybe of a new actor at the address of one from an earlier scene: start
         // its cache over, under its own draw object
+        std::erase_if(frozen.by_model, [&](const auto &kv) { return kv.second.actor == actor; });
         std::erase_if(frozen.by_draw, [&](const auto &kv) { return kv.second.actor == actor; });
         if (frozen.cache) pica::gpu::vr_cache_drop(actor, false);
-        if (uint32_t d = draw_object(actor)) frozen.by_draw[d] = {actor, frozen.walks, frozen.walks + CHECK_FIRST};
+        if (std::find(frozen.unmapped.begin(), frozen.unmapped.end(), actor) == frozen.unmapped.end())
+            frozen.unmapped.push_back(actor);
+        frozen.kept_info[actor] = {rd(actor), frozen.scene};
         if (frozen.log && std::find(frozen.seen.begin(), frozen.seen.end(), actor) == frozen.seen.end()) {
             frozen.seen.push_back(actor);
             auto words = [](uint32_t a, int n) {
@@ -688,52 +798,118 @@ extern "C" void f_00250f7c(Ctx *RECOMP_RESTRICT ctx) {
     f_00250f7c_orig(ctx);
 }
 
-// An actor's models are drawn by 0x32fcec(draw object), called from the draw walk. Its commands
-// go into the frame's command buffer between the write pointer (0x3e2e30) before and after the
-// call, and that span is how the replay knows which draws are whose. A frozen actor is drawn
-// normally for its first frames (the cache takes its draws from one of them, two walks in, once
-// the 60 fps patch's blend has settled), and once the cache has it, the call is skipped: nothing is
-// written or shaded, and the replay puts the cached triangles in at that point of the buffer.
+// A class's instances are drawn by 0x32fcec(draw object), called from the draw walk, and each
+// shape of each instance by 0x190f58(shape, model) inside it. Their commands go into the frame's
+// command buffer between the write pointer (0x3e2e30) before and after the call, and those spans
+// are how the replay knows which draws are whose: a kept actor's shapes get spans of their own,
+// and the rest of the class's call spans with actor 0. A frozen actor is drawn normally for its
+// first frames (the cache takes its draws from one of them, two walks in, once the 60 fps patch's
+// blend has settled), and once the cache has it, its shapes are skipped: nothing is written or
+// shaded for it, and the replay puts the cached triangles in where its first shape would have
+// gone. The other instances of the class are drawn by the game as always.
+namespace {
+uint32_t group_lo = 0, gap_lo = 0;
+bool in_group = false;
+} // namespace
+// a kept actor's first draw this walk: cached (skipped, its cache inserted at `lo`), checked or live
+static void frozen_decide(Frozen::Kept &k, uint32_t lo) {
+    if (k.walk == frozen.walks) return;
+    k.walk = frozen.walks;
+    const uint32_t actor = k.actor;
+    int state = pica::gpu::vr_cache_state(actor);
+    k.check = frozen.check && (state == 2 || state == 4);
+    k.cached = state == 2 && !frozen.check;
+    static const bool no_check = std::getenv("SM3DL_VR_DIAG_NOCHECK") != nullptr; // measuring only
+    if (k.cached && frozen.walks >= k.next_check && !no_check)
+        k.next_check = frozen.walks + CHECK_EVERY, k.cached = false, k.check = true;
+    if (k.cached) pica::gpu::vr_cache_insert(lo, actor);
+    else frozen.live_draws++;
+    if (state == 4 && !frozen.check && !k.live_logged) {
+        k.live_logged = true;
+        LOG("vr: frozen actor %08x '%s' moves while frozen: the game draws it live", actor, actor_name(actor).c_str());
+    }
+}
+// A single-instance draw object's draw (0x32fcec for class drawers, 0x335704 for the other kind):
+// when it belongs to a kept actor, the whole call is the actor's. True when it was handled here.
+static bool solo_call(Ctx *ctx, void (*orig)(Ctx *)) {
+    const uint32_t d = ctx->r[0], lo = rd(CMD_WRITE);
+    if (auto it = frozen.by_draw.find(d); it != frozen.by_draw.end()) {
+        Frozen::Kept &k = it->second;
+        if (k.walk == ~0u) frozen.by_draw_seen++;
+        frozen_decide(k, lo);
+        if (k.cached) {
+            frozen.cached_skips++;
+            return true;
+        }
+        orig(ctx);
+        pica::gpu::vr_cache_span(lo, rd(CMD_WRITE), k.actor, k.check ? 3 : frozen.walks >= k.froze + 2 ? 1 : 0);
+        return true;
+    }
+    if (auto w = frozen.woke.find(d); w != frozen.woke.end()) {
+        // its actor woke: the first live draws get checked against the cache
+        const uint32_t actor = w->second.first;
+        const bool due = frozen.walks <= w->second.second + 1;
+        if (!due) frozen.woke.erase(w);
+        orig(ctx);
+        pica::gpu::vr_cache_span(lo, rd(CMD_WRITE), due ? actor : 0, due ? 2 : 0);
+        return true;
+    }
+    return false;
+}
+extern "C" void f_00335704(Ctx *RECOMP_RESTRICT ctx) {
+    if (!frozen.on || !frozen.cache || frozen.by_draw.empty() && frozen.woke.empty() || !solo_call(ctx, f_00335704_orig))
+        f_00335704_orig(ctx);
+}
 extern "C" void f_0032fcec(Ctx *RECOMP_RESTRICT ctx) {
     if (!frozen.on || !frozen.cache) {
         f_0032fcec_orig(ctx);
         return;
     }
-    uint32_t d = ctx->r[0], lo = rd(CMD_WRITE);
-    auto it = frozen.by_draw.find(d);
-    if (it == frozen.by_draw.end() && frozen.mapped_walk != frozen.walks) {
-        // actors clipped as they were placed can get their draw object later: look again, once a walk
+    if (frozen.mapped_walk != frozen.walks) {
+        // actors clipped as they were placed get their model later: look again, once a walk
         frozen.mapped_walk = frozen.walks;
-        for (uint32_t a : frozen.kept)
-            if (uint32_t o = draw_object(a); o && !frozen.by_draw.count(o))
-                frozen.by_draw[o] = {a, frozen.walks, frozen.walks + CHECK_FIRST};
-        it = frozen.by_draw.find(d);
+        if (!frozen.unmapped.empty()) map_kept();
     }
-    uint32_t actor = it == frozen.by_draw.end() ? 0 : it->second.actor;
-    int state = actor ? pica::gpu::vr_cache_state(actor) : 0;
-    bool ready = state == 2, check = frozen.check && (state == 2 || state == 4);
-    if (ready && !frozen.check) {
-        if (frozen.walks >= it->second.next_check) it->second.next_check = frozen.walks + CHECK_EVERY, check = true;
-        else {
-            pica::gpu::vr_cache_insert(lo, actor);
+    group_lo = gap_lo = rd(CMD_WRITE);
+    if (solo_call(ctx, f_0032fcec_orig)) return;
+    in_group = !frozen.by_model.empty() || !frozen.woke.empty();
+    const bool had = in_group;
+    f_0032fcec_orig(ctx);
+    in_group = false;
+    uint32_t hi = rd(CMD_WRITE);
+    if (!had) {
+        if (hi != group_lo) pica::gpu::vr_cache_span(group_lo, hi, 0, 0);
+    } else if (hi > gap_lo) pica::gpu::vr_cache_span(gap_lo, hi, 0, 0);
+}
+extern "C" void f_00190f58(Ctx *RECOMP_RESTRICT ctx) {
+    if (!in_group) {
+        f_00190f58_orig(ctx);
+        return;
+    }
+    const uint32_t model = ctx->r[1], lo = rd(CMD_WRITE);
+    uint32_t actor = 0;
+    int mode = 0;
+    auto it = frozen.by_model.find(model);
+    if (it != frozen.by_model.end()) {
+        Frozen::Kept &k = it->second;
+        actor = k.actor;
+        frozen_decide(k, lo); // its first shape this walk decides for all of them
+        if (k.cached) {
             frozen.cached_skips++;
             return;
         }
+        mode = k.check ? 3 : frozen.walks >= k.froze + 2 ? 1 : 0;
+    } else if (auto w = frozen.woke.find(model); w != frozen.woke.end()) {
+        // the walk after it woke: its live draws get checked against the cache it had
+        if (frozen.walks > w->second.second + 1) frozen.woke.erase(w);
+        else actor = w->second.first, mode = 2;
     }
-    if (state == 4 && !frozen.check && !it->second.live_logged) {
-        it->second.live_logged = true;
-        LOG("vr: frozen actor %08x '%s' moves while frozen: the game draws it live", actor, actor_name(actor).c_str());
-    }
-    f_0032fcec_orig(ctx);
+    f_00190f58_orig(ctx);
+    if (!actor) return;
     uint32_t hi = rd(CMD_WRITE);
-    int mode = 0;
-    if (actor) frozen.live_draws++, mode = check ? 3 : frozen.walks >= it->second.froze + 2 ? 1 : 0;
-    else if (auto w = frozen.woke.find(d); w != frozen.woke.end()) {
-        // the first walk after it woke: its live draws get checked against the cache it had
-        actor = w->second.first, mode = 2;
-        frozen.woke.erase(w);
-    }
-    if (hi != lo || actor) pica::gpu::vr_cache_span(lo, hi, actor, mode);
+    if (lo > gap_lo) pica::gpu::vr_cache_span(gap_lo, lo, 0, 0);
+    pica::gpu::vr_cache_span(lo, hi, actor, mode);
+    gap_lo = hi;
 }
 
 namespace sm3dl_vr {

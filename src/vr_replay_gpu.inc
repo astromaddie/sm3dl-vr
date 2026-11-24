@@ -781,7 +781,7 @@ bool have_p_now = false;
 struct Stats {
     uint64_t frozen_draws = 0, other_span_draws = 0, loose_draws = 0, captured = 0, inserted_actors = 0,
              inserted_draws = 0, missed = 0, size_skips = 0, dead_textures = 0, no_p = 0, at_end = 0,
-             changed_draws = 0, went_live = 0, animated_draws = 0, went_actors = 0;
+             changed_draws = 0, went_live = 0, animated_draws = 0, went_actors = 0, emit_ns = 0;
 } stats;
 
 void mat_mul(const float *a, const float *b, float *out) {
@@ -1147,6 +1147,12 @@ bool vr_cache_texture_alive(SDL_GPUTexture *t) {
 }
 
 void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface *depth) {
+    static const bool diag_noemit = std::getenv("SM3DL_VR_DIAG_NOEMIT") != nullptr; // measuring only
+    if (diag_noemit) return;
+    struct Timer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timer() { vrc::stats.emit_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
+    } timer;
     float v_now[16], pv_now[16];
     vrc::view4(walk.view, v_now);
     vrc::stats.inserted_actors++;
@@ -1287,13 +1293,13 @@ void vr_cache_log_impl(uint32_t tick) {
         "while frozen | since the last: "
         "draws in frozen spans %llu, in other spans %llu, outside any span %llu; captured %llu; inserted %llu actors, %llu "
         "draws (%llu runs ended with some); %llu inserts missed, %llu size skips, %llu dead textures, %llu without P; "
-        "%llu checked draws animated in place, %llu moved, %llu checks found the actor moved, %llu actors went live",
+        "%llu checked draws animated in place, %llu moved, %llu checks found the actor moved, %llu actors went live; %.1f ms emitting",
         tick, states[1], states[2], draws, verts, states[3], states[4], (unsigned long long)s.frozen_draws,
         (unsigned long long)s.other_span_draws, (unsigned long long)s.loose_draws, (unsigned long long)s.captured,
         (unsigned long long)s.inserted_actors, (unsigned long long)s.inserted_draws, (unsigned long long)s.at_end, (unsigned long long)s.missed,
         (unsigned long long)s.size_skips, (unsigned long long)s.dead_textures, (unsigned long long)s.no_p,
         (unsigned long long)s.animated_draws, (unsigned long long)s.changed_draws, (unsigned long long)s.went_actors,
-        (unsigned long long)s.went_live);
+        (unsigned long long)s.went_live, s.emit_ns / 1e6);
     s = {};
 }
 
