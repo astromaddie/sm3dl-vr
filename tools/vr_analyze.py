@@ -277,7 +277,7 @@ def jobs(d):
             lines.append(f"draw {r['i']} {mode} {mats[key]}")
         lines.append("end")
 
-    job("identity_final", left_end, 0, {})
+    job("identity_final", left_end, 0, {r["i"]: ("r", refit(r)) for r in left if r.get("cached")})
     for w in (0, 1):
         job(f"identity_raw_w{w}", left_end, w,
             {r["i"]: ("r", refit(r)) for r in left if r["cls"] not in ("rtt", "bottom")})
@@ -463,6 +463,8 @@ def views(d):
         rel = wpos[:, :3] - at
         horiz = np.hypot(rel[:, 0], rel[:, 2])
         summary["world_draws"] = len(pts)
+        summary["cached_draws"] = sum(1 for r in left if r.get("cached"))
+        summary["cached_vertices"] = int(sum(len(r["raw"]) for r in left if r.get("cached")))
         summary["world_vertices"] = int(len(clip))
         summary["horizontal_reach_pct"] = {p: float(np.percentile(horiz, p)) for p in (50, 90, 99, 100)}
     lines = []
@@ -481,7 +483,7 @@ def views(d):
             lines.append(f"draw {i} {mode} {mats[k]}")
         lines.append("end")
 
-    job("identity_final", {})
+    job("identity_final", {r["i"]: ("r", refit(r)) for r in draws if r.get("cached")})  # cached: raw only
     job("identity_raw_w0", {r["i"]: ("r", refit(r)) for r in left if r["cls"] not in ("rtt", "bottom")})
     for name, (epos, eat) in poses.items():
         v_eye = look_at(epos, eat, np.array([0.0, 1.0, 0.0]))

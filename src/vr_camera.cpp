@@ -22,6 +22,7 @@
 //   holding from that tick on. Tick 0 is the first logic tick, after <file>.go appears, with an
 //   active camera that wasn't seen before (entering a course). While it runs, the HID timer stops writing
 //   the pad ring and the pad gets exactly one sample just before each logic tick.
+//   SM3DL_VR_CAPTURE_AT=<tick>,... starts a VR capture just before each of these script ticks.
 // SM3DL_VR_CLIP=log|off
 //   Probe the actor clipping judge's range tests: 0x33013c (view frustum widened by the actor's
 //   radius, with the far distance in s2, -1 for none) and 0x330134 (the same with the judge's own
@@ -31,10 +32,14 @@
 //   camera every 300 ticks. "off" also answers "in range"
 //   to every call, so nothing is clipped. That changes game logic (clipped actors don't move); it's
 //   for measuring what clipping hides, never for play.
-// SM3DL_VR_FROZEN=0|log
-//   0 turns off the frozen-draw rule, which is on by default in VR builds. log also logs each
-//   actor it keeps drawn, once: its name, class (vtable) and the start of the actor and its draw
-//   info.
+// SM3DL_VR_FROZEN=0|live|check|log|live,log
+//   0 turns off the frozen-draw rule, which is on by default in VR builds. By default a frozen
+//   actor is drawn by the game for its first frames and then from a cache of one of them (see
+//   f_0032fcec below and src/vr_replay_gpu.inc), so it costs no vertex shading while it stays
+//   frozen. live keeps the game drawing it every frame instead. check builds the caches but keeps
+//   drawing frozen actors live, and measures how far the live draws are from the cached ones. log
+//   also logs each actor it keeps
+//   drawn, once: its name, class (vtable) and the start of the actor and its draw info.
 //   When the clipping judge clips an actor, startClipped (0x2795c0) asks for the actor to leave
 //   both the scene (movement and animation, 0x252b04) and the draw (0x250f94). The rule drops only
 //   the draw request, so a clipped actor stays on the table in its last pose and doesn't move, and
@@ -53,11 +58,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern "C" {
+extern void (*vr_trace_hook)(const Ctx *ctx, uint32_t addr); // log.cpp (VR builds)
 void f_003a19bc_orig(Ctx *ctx);
 void f_0024b12c_orig(Ctx *ctx);
 void f_0036de88(Ctx *ctx); // LookAt: rebuilds the 3x4 view at cam+4 from pos, at, up
@@ -66,7 +74,18 @@ void f_0033013c_orig(Ctx *ctx);
 void f_00330134_orig(Ctx *ctx);
 void f_00250f94_orig(Ctx *ctx); // ask for an actor's draw to be disconnected
 void f_00250f7c_orig(Ctx *ctx); // ask for it to be connected again
+void f_0032fcec_orig(Ctx *ctx); // draw an actor's models (r0 its draw object)
 }
+
+namespace pica::gpu { // the frozen-actor cache, src/vr_replay_gpu.inc
+void vr_cache_walk(const float view[12]);
+void vr_cache_span(uint32_t lo, uint32_t hi, uint32_t actor, int mode); // 1 keep its draws, 2 or 3 check them
+void vr_cache_insert(uint32_t at, uint32_t actor);
+int vr_cache_state(uint32_t actor); // 0 none, 1 capturing, 2 cached, 3 or 4 drawn live
+void vr_cache_measure_only();
+void vr_cache_drop(uint32_t actor, bool woke);
+void vr_cache_log(uint32_t tick);
+} // namespace pica::gpu
 
 namespace hle {
 void vr_hid_pump(); // hid.cpp (VR builds): one pad sample now, from vr_hid_script_input
@@ -104,12 +123,39 @@ struct Clip {
 } clip;
 
 // the frozen-draw rule: actors whose draw disconnect was dropped, so their endClipped reconnect
-// must be dropped too
+// must be dropped too. With the cache on, each one's draw object (its models' drawer, actor+0x18
+// then +0x18) is looked up when the game draws it.
 struct Frozen {
-    bool on = true, log = false;
+    bool on = true, log = false, cache = true, check = false;
     std::vector<uint32_t> kept, seen;
+    struct Kept {
+        uint32_t actor, froze, next_check; // the walks it froze in and gets drawn live again for a check
+        bool live_logged = false;
+    };
+    std::unordered_map<uint32_t, Kept> by_draw; // by draw object
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> woke;    // draw object: actor, walk it woke in
     uint32_t dropped = 0, reconnects_dropped = 0, other = 0;
+    uint32_t walks = 0, cached_skips = 0, live_draws = 0, mapped_walk = ~0u;
 } frozen;
+constexpr uint32_t CMD_WRITE = 0x003e2e30; // the game's command buffer write pointer
+// A cached actor is drawn live once now and then, and its draws checked against the cache: the
+// first time 6 walks after it froze (its cache is taken at 2), then every 30 walks (half a second).
+// One that went somewhere (a rail it keeps riding, a bird) is drawn live from then on, so it
+// doesn't jump when it wakes. Animation in place (a coin turning, a flag waving) stays frozen.
+constexpr uint32_t CHECK_FIRST = 6, CHECK_EVERY = 30;
+
+// SM3DL_VR_PROBE=<dir>,<tick>[,<dispatches>]: every guest call (address, r0, r1, lr, thread) and
+// every command list and draw the runtime processes, in one sequence, from the dispatch before
+// logic tick <tick> for <dispatches> dispatches (4 by default). For finding who draws what.
+struct Probe {
+    std::string dir;
+    uint32_t tick = 0, dispatches = 4, left = 0;
+    struct Ev {
+        uint32_t kind, addr, r0, r1, lr, thread;
+    };
+    std::vector<Ev> evs;
+    std::mutex lock;
+} probe;
 
 struct State {
     std::FILE *csv = nullptr;
@@ -136,6 +182,7 @@ bool wide_file_on = false;
 float last_real[9], last_cap[9], last_cot = 0;
 bool have_last = false;
 bool rendering = false; // between a render stage and the next stage 0
+bool capture_due = false; // SM3DL_VR_CAPTURE_AT: start a capture at the next draw walk
 
 void init() {
     static bool done = false;
@@ -161,8 +208,26 @@ void init() {
         clip.mode = std::strcmp(e, "off") == 0 ? 2 : 1;
         LOG("vr: clipping probe %s", clip.mode == 2 ? "off (nothing clipped; logic changes)" : "log");
     }
-    if (const char *e = std::getenv("SM3DL_VR_FROZEN")) frozen.on = std::strcmp(e, "0") != 0, frozen.log = std::strcmp(e, "log") == 0;
-    LOG("vr: clipped actors %s", frozen.on ? "stay drawn, frozen" : "are hidden (the game's rule)");
+    if (const char *e = std::getenv("SM3DL_VR_FROZEN")) {
+        std::string v = e;
+        frozen.on = v != "0", frozen.log = v.find("log") != std::string::npos, frozen.cache = v.find("live") == std::string::npos;
+        frozen.check = v.find("check") != std::string::npos;
+        if (frozen.check) pica::gpu::vr_cache_measure_only();
+    }
+    LOG("vr: clipped actors %s", !frozen.on ? "are hidden (the game's rule)"
+                                 : frozen.cache ? "stay drawn, frozen, from a cache of their first frozen frame"
+                                                : "stay drawn, frozen, drawn by the game every frame");
+    if (const char *e = std::getenv("SM3DL_VR_PROBE")) {
+        std::string v = e;
+        auto c1 = v.find(',');
+        probe.dir = v.substr(0, c1);
+        if (c1 != std::string::npos) {
+            probe.tick = uint32_t(std::strtoul(v.c_str() + c1 + 1, nullptr, 0));
+            auto c2 = v.find(',', c1 + 1);
+            if (c2 != std::string::npos) probe.dispatches = uint32_t(std::strtoul(v.c_str() + c2 + 1, nullptr, 0));
+        }
+        LOG("vr: probe at tick %u for %u dispatches into %s", probe.tick, probe.dispatches, probe.dir.c_str());
+    }
     if (const char *e = std::getenv("SM3DL_VR_STATE")) {
         state.csv = std::fopen(e, "wb");
         if (state.csv)
@@ -348,6 +413,11 @@ void frozen_tick() {
         LOG("vr: frozen draw tick %u: %zu clipped actors kept drawn; so far %u draw disconnects and %u reconnects dropped, "
             "%u other draw requests for kept actors",
             tick, frozen.kept.size(), frozen.dropped, frozen.reconnects_dropped, frozen.other);
+    if (frozen.on && frozen.cache && tick % 300 == 0) {
+        LOG("vr: frozen cache tick %u: %u draws skipped for cached actors, %u drawn live, over %u walks", tick,
+            frozen.cached_skips, frozen.live_draws, frozen.walks);
+        pica::gpu::vr_cache_log(tick);
+    }
 }
 
 void script_tick() {
@@ -376,6 +446,19 @@ void script_tick() {
     for (auto &[at, input] : script.lines)
         if (at <= t) in = input;
     script.now = in;
+    // SM3DL_VR_CAPTURE_AT=<tick>,...: start a capture (SM3DL_VR_CAPTURE) at these course ticks, so
+    // captures from different runs show the same frame
+    static const std::vector<int> capture_at = [] {
+        std::vector<int> v;
+        if (const char *e = std::getenv("SM3DL_VR_CAPTURE_AT"))
+            for (std::stringstream ss(e); ss.good();) {
+                std::string x;
+                std::getline(ss, x, ',');
+                if (!x.empty()) v.push_back(std::atoi(x.c_str()));
+            }
+        return v;
+    }();
+    if (std::find(capture_at.begin(), capture_at.end(), t) != capture_at.end()) capture_due = true; // at the draw
     if (!script.lines.empty() && t == script.lines.back().first + 1) {
         std::ofstream(script.path + ".done").put('\n');
         LOG("vr: input script done at tick %u", tick);
@@ -402,6 +485,54 @@ frontend::Input hid_script_input() { return script.now; }
 
 using namespace sm3dl_vr;
 
+static std::string actor_name(uint32_t actor);
+
+namespace sm3dl_vr {
+bool probe_on = false;
+namespace {
+thread_local uint32_t probe_thread = 0;
+uint32_t probe_threads = 0;
+void probe_call(const Ctx *ctx, uint32_t addr) {
+    std::lock_guard lk(probe.lock);
+    if (!probe_thread) probe_thread = ++probe_threads;
+    probe.evs.push_back({0, addr, ctx->r[0], ctx->r[1], ctx->r[14], probe_thread});
+}
+void probe_start() {
+    probe_on = true;
+    probe.left = probe.dispatches;
+    probe.evs.reserve(1 << 24);
+    std::error_code ec;
+    std::filesystem::create_directories(probe.dir, ec);
+    if (std::FILE *f = std::fopen((std::filesystem::path(probe.dir) / "kept.txt").string().c_str(), "w")) {
+        for (uint32_t a : frozen.kept) {
+            uint32_t info = rd(a + 0x18);
+            std::fprintf(f, "%08x %08x %08x %08x %s\n", a, rd(a), info, info ? rd(info + 0x18) : 0, actor_name(a).c_str());
+        }
+        std::fclose(f);
+    }
+    vr_trace_hook = probe_call;
+    LOG("vr: probe started at tick %u", rd(TICKS));
+}
+void probe_stop() {
+    vr_trace_hook = nullptr;
+    probe_on = false;
+    std::lock_guard lk(probe.lock);
+    if (std::FILE *f = std::fopen((std::filesystem::path(probe.dir) / "events.bin").string().c_str(), "wb")) {
+        std::fwrite(probe.evs.data(), sizeof(Probe::Ev), probe.evs.size(), f);
+        std::fclose(f);
+    }
+    LOG("vr: probe wrote %zu events", probe.evs.size());
+    probe.evs.clear();
+    probe.evs.shrink_to_fit();
+    probe.dir.clear();
+}
+} // namespace
+void probe_gpu(uint32_t kind, uint32_t a, uint32_t b) {
+    std::lock_guard lk(probe.lock);
+    probe.evs.push_back({1 + kind, a, b, 0, 0, 0});
+}
+} // namespace sm3dl_vr
+
 extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
     init();
     uint32_t stage = ctx->r[0];
@@ -409,6 +540,10 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
     if (stage == 0) {
         dispatches++;
         restore(ctx);
+        if (probe_on && --probe.left == 0) probe_stop();
+        if (!probe_on && !probe.dir.empty() && script.running && rd(TICKS) + 1 - uint32_t(script.start_tick) == probe.tick &&
+            !(rd(DISPATCH) & 1))
+            probe_start();
     }
     f_003a19bc_orig(ctx);
     if (stage == 0) {
@@ -429,6 +564,20 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         dump_camera(dumped);
     }
     if (wide_active()) swap_in(ctx);
+    if (stage == 1 && capture_due) {
+        // the trigger goes in as the draw starts, so the capture holds this frame's whole pass
+        capture_due = false;
+        if (const char *dir = std::getenv("SM3DL_VR_CAPTURE")) std::ofstream(std::filesystem::path(dir) / "trigger").put('\n');
+    }
+    if (stage == 1 && frozen.on && frozen.cache) {
+        // the draw walk follows, with this camera
+        uint32_t cam = rd(ACTIVE);
+        float view[12] = {};
+        if (cam && rd(cam) == LOOKAT_VTABLE)
+            for (int i = 0; i < 12; i++) view[i] = rdf(cam + 4 + 4 * uint32_t(i));
+        frozen.walks++;
+        pica::gpu::vr_cache_walk(view);
+    }
 }
 
 extern "C" void f_0024b12c(Ctx *RECOMP_RESTRICT ctx) {
@@ -456,14 +605,29 @@ extern "C" void f_00330134(Ctx *RECOMP_RESTRICT ctx) { clip_probe(ctx, f_0033013
 
 // The draw requests: r0 is the actor. startClipped's disconnect returns to 0x27968c and
 // endClipped's reconnect to 0x2798c0 (the same addresses in every inlined copy).
-static bool frozen_forget(uint32_t actor) {
+static uint32_t draw_object(uint32_t actor) {
+    uint32_t info = rd(actor + 0x18);
+    return info ? rd(info + 0x18) : 0;
+}
+static bool frozen_forget(uint32_t actor, bool woke = false) {
     auto it = std::find(frozen.kept.begin(), frozen.kept.end(), actor);
     if (it == frozen.kept.end()) return false;
     frozen.kept.erase(it);
+    for (auto d = frozen.by_draw.begin(); d != frozen.by_draw.end(); ++d)
+        if (d->second.actor == actor) {
+            if (woke && frozen.cache) frozen.woke[d->first] = {actor, frozen.walks};
+            frozen.by_draw.erase(d);
+            break;
+        }
+    // it draws live from now on; when it woke, its next live draws get checked against the cache
+    if (frozen.cache && woke && pica::gpu::vr_cache_state(actor) == 2)
+        LOG("vr: cached actor %08x '%s' woke at course tick %d", actor, actor_name(actor).c_str(),
+            script.running ? int(rd(TICKS)) - script.start_tick : -1);
+    if (frozen.cache) pica::gpu::vr_cache_drop(actor, woke);
     return true;
 }
 // the actor's name from its placement (actor+0x10), "" if there's none
-static std::string actor_name(uint32_t actor) {
+std::string actor_name(uint32_t actor) {
     std::string name;
     for (uint32_t i = 0, n = rd(actor + 0x10); n && i < 64 && mem::is_committed(n + i); i++) {
         char c = char(*mem::ptr(n + i));
@@ -477,6 +641,11 @@ extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
     uint32_t actor = ctx->r[0];
     if (frozen.on && ctx->r[14] == 0x0027968cu) {
         if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) frozen.kept.push_back(actor);
+        // a fresh freeze, maybe of a new actor at the address of one from an earlier scene: start
+        // its cache over, under its own draw object
+        std::erase_if(frozen.by_draw, [&](const auto &kv) { return kv.second.actor == actor; });
+        if (frozen.cache) pica::gpu::vr_cache_drop(actor, false);
+        if (uint32_t d = draw_object(actor)) frozen.by_draw[d] = {actor, frozen.walks, frozen.walks + CHECK_FIRST};
         if (frozen.log && std::find(frozen.seen.begin(), frozen.seen.end(), actor) == frozen.seen.end()) {
             frozen.seen.push_back(actor);
             auto words = [](uint32_t a, int n) {
@@ -498,13 +667,61 @@ extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
 extern "C" void f_00250f7c(Ctx *RECOMP_RESTRICT ctx) {
     init();
     uint32_t actor = ctx->r[0];
-    bool kept = frozen_forget(actor);
+    bool kept = frozen_forget(actor, ctx->r[14] == 0x002798c0u);
     if (kept && ctx->r[14] == 0x002798c0u) {
         frozen.reconnects_dropped++;
         return;
     }
     if (kept) frozen.other++;
     f_00250f7c_orig(ctx);
+}
+
+// An actor's models are drawn by 0x32fcec(draw object), called from the draw walk. Its commands
+// go into the frame's command buffer between the write pointer (0x3e2e30) before and after the
+// call, and that span is how the replay knows which draws are whose. A frozen actor is drawn
+// normally for its first frames (the cache takes its draws from one of them, two walks in, once
+// the 60 fps patch's blend has settled), and once the cache has it, the call is skipped: nothing is
+// written or shaded, and the replay puts the cached triangles in at that point of the buffer.
+extern "C" void f_0032fcec(Ctx *RECOMP_RESTRICT ctx) {
+    if (!frozen.on || !frozen.cache) {
+        f_0032fcec_orig(ctx);
+        return;
+    }
+    uint32_t d = ctx->r[0], lo = rd(CMD_WRITE);
+    auto it = frozen.by_draw.find(d);
+    if (it == frozen.by_draw.end() && frozen.mapped_walk != frozen.walks) {
+        // actors clipped as they were placed can get their draw object later: look again, once a walk
+        frozen.mapped_walk = frozen.walks;
+        for (uint32_t a : frozen.kept)
+            if (uint32_t o = draw_object(a); o && !frozen.by_draw.count(o))
+                frozen.by_draw[o] = {a, frozen.walks, frozen.walks + CHECK_FIRST};
+        it = frozen.by_draw.find(d);
+    }
+    uint32_t actor = it == frozen.by_draw.end() ? 0 : it->second.actor;
+    int state = actor ? pica::gpu::vr_cache_state(actor) : 0;
+    bool ready = state == 2, check = frozen.check && (state == 2 || state == 4);
+    if (ready && !frozen.check) {
+        if (frozen.walks >= it->second.next_check) it->second.next_check = frozen.walks + CHECK_EVERY, check = true;
+        else {
+            pica::gpu::vr_cache_insert(lo, actor);
+            frozen.cached_skips++;
+            return;
+        }
+    }
+    if (state == 4 && !frozen.check && !it->second.live_logged) {
+        it->second.live_logged = true;
+        LOG("vr: frozen actor %08x '%s' moves while frozen: the game draws it live", actor, actor_name(actor).c_str());
+    }
+    f_0032fcec_orig(ctx);
+    uint32_t hi = rd(CMD_WRITE);
+    int mode = 0;
+    if (actor) frozen.live_draws++, mode = check ? 3 : frozen.walks >= it->second.froze + 2 ? 1 : 0;
+    else if (auto w = frozen.woke.find(d); w != frozen.woke.end()) {
+        // the first walk after it woke: its live draws get checked against the cache it had
+        actor = w->second.first, mode = 2;
+        frozen.woke.erase(w);
+    }
+    if (hi != lo || actor) pica::gpu::vr_cache_span(lo, hi, actor, mode);
 }
 
 namespace sm3dl_vr {
