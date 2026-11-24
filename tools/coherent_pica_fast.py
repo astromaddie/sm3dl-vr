@@ -91,7 +91,11 @@ void coherent_select_performance_cores() {
         '        job = &fn;\n        job_count = count;\n        pending.store(lanes - 1, std::memory_order_relaxed);\n'
         '        generation.fetch_add(1, std::memory_order_release);\n        generation.notify_all();',
         '''        // Small draws rarely benefit from waking all available lanes.
-        constexpr size_t group = 192;
+        // SM3DL_VERTEX_GROUP: vertices per woken lane (default 192).
+        static const size_t group = [] {
+            const char *value = std::getenv("SM3DL_VERTEX_GROUP");
+            return value && std::atoi(value) > 0 ? size_t(std::atoi(value)) : size_t(192);
+        }();
         const size_t active = std::min(size_t(lanes), (count + group - 1) / group);
         if (active < 2) return fn(0, count);
         job = &fn;

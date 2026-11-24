@@ -18,7 +18,7 @@ elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
 endif()
 set(SM3DL_AARCH64 OFF)
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-    # The Steam Frame build: no shader JIT (src/pica_shader_jit.cpp), NEON for the SSE
+    # The Steam Frame build: an AArch64 shader JIT (src/pica_shader_jit_arm64.cpp), NEON for the SSE
     # helpers (src/sm3dl_simd.h). x86 never fuses a*b+c and has a signed char, so
     # keep both here and the results match the x86 builds.
     set(SM3DL_AARCH64 ON)
@@ -118,7 +118,7 @@ set(RUNTIME_FILES
 )
 list(TRANSFORM RUNTIME_FILES PREPEND "${RUNTIME}/src/")
 
-add_executable(SuperMario3DLand src/main.cpp src/shared_font.cpp src/save_storage.cpp src/pica_shader_jit.cpp
+add_executable(SuperMario3DLand src/main.cpp src/shared_font.cpp src/save_storage.cpp src/pica_shader_jit.cpp src/pica_shader_jit_arm64.cpp src/pica_shader_jit_check.cpp
     src/cecd.cpp src/microphone.cpp src/local_mii.cpp src/apt_wrap.cpp src/hd_texture_pack.cpp src/cityhash64.cpp ${RUNTIME_FILES})
 set_target_properties(SuperMario3DLand PROPERTIES OUTPUT_NAME SuperMario3DLandRecompiled)
 target_include_directories(SuperMario3DLand PRIVATE "${RUNTIME}/include" "${RUNTIME}/src" "${GENERATED}" src)
@@ -158,6 +158,7 @@ add_test(NAME native_display_colors COMMAND SuperMario3DLand --verify-display-co
 add_test(NAME gamepad_mapping COMMAND SuperMario3DLand --verify-gamepad)
 add_test(NAME display_aspect_ratios COMMAND SuperMario3DLand --verify-aspect-ratio)
 add_test(NAME mystery_box_applet_wrap COMMAND SuperMario3DLand --verify-apt-wrap)
+add_test(NAME vertex_shader_jit COMMAND SuperMario3DLand --verify-shader-jit)
 
 set(LCD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/sm3dl_lcd.inc")
 add_custom_command(OUTPUT "${LCD_HEADER}"
