@@ -80,7 +80,8 @@ struct Settings {
     int eye_size = 1120;         // pixels, square, clamped to the runtime's limit (next launch)
     int eye_rate = 60;           // 60: fresh eyes every other frame at 120 Hz; 0: every frame
     int snap_angle = 30;
-    bool hud_panel = true;
+    int hud_panel = 1;           // 1: the top screen as a small monitor at the table's far edge;
+                                 // 2: only the HUD's 2D draws (not working yet); 0: none
 } cfg;
 std::set<std::string> edited;
 std::filesystem::path cfg_path;
@@ -99,7 +100,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
-    else if (k == "hud_panel") cfg.hud_panel = f != 0;
+    else if (k == "hud_panel") cfg.hud_panel = std::clamp(int(f), 0, 2);
 }
 std::string get_key(const std::string &k) {
     char b[32];
@@ -945,7 +946,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     SDL_GPUTransferBuffer *dumps[2] = {};
     int lw = 0, lh = 0, bw = 0, bh = 0;
-    SDL_GPUTexture *top = xr.course ? nullptr : pica::gpu::vr_live_lcd(true, &lw, &lh);
+    SDL_GPUTexture *top = pica::gpu::vr_live_lcd(true, &lw, &lh);
     SDL_GPUTexture *bottom = xr.course ? nullptr : pica::gpu::vr_live_lcd(false, &bw, &bh);
     auto draw_eye = [&](const XrView &view, SDL_GPUTexture *target, int e) {
         const M4 p = projection(view.fov, NEAR_M, FAR_M);
@@ -955,21 +956,23 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         M4 sky = mul(p, mul(rotation_only(v), mul(rot, scale(SKY_M / 83300.0, SKY_M / 83300.0, SKY_M / 83300.0))));
         pica::gpu::VrPanel panels[2];
         int np = 0;
-        if (xr.course && cfg.hud_panel && info.hud_tex && info.hud_w) {
-            // a slim panel standing at the table's far edge, turned to face you, tilted back a little
+        SDL_GPUTexture *hud = cfg.hud_panel == 2 ? info.hud_tex : cfg.hud_panel == 1 ? top : nullptr;
+        const uint32_t hud_w = cfg.hud_panel == 2 ? info.hud_w : uint32_t(lw), hud_h = cfg.hud_panel == 2 ? info.hud_h : uint32_t(lh);
+        if (xr.course && hud && hud_w) {
+            // a small panel standing at the table's far edge, turned to face you, tilted back a little
             float dist, height;
             {
                 std::lock_guard lk(cfg_lock);
                 dist = cfg.table_distance, height = cfg.table_height;
             }
-            const double pw = 0.42, ph = pw * info.hud_h / info.hud_w;
+            const double pw = 0.42, ph = pw * hud_h / hud_w;
             M4 place = mul(rot_y(xr.user_yaw), translate(0, 0, -0.4));
             double cx = place.m[3], cz = place.m[11] - dist, cy = height + 0.05 + ph / 2;
             double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
             M4 model = mul(translate(cx, cy, cz), mul(rot_y(-face), mul(rot_x(-0.17), scale(pw, ph, 1))));
             to_float(mul(pv, model), panels[np].mvp);
-            panels[np].tex = info.hud_tex;
-            panels[np].min_alpha = 0.55f;
+            panels[np].tex = hud;
+            panels[np].min_alpha = cfg.hud_panel == 2 ? 0.55f : 1.0f;
             panels[np].premultiplied = true;
             np++;
         } else if (!xr.course && top) {
