@@ -298,7 +298,16 @@ I don't think a NEON-tuned interpreter alone closes a 2.5x gap, since `run_shade
 
 The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built with `SM3DL_FRAME_VR=1 tools/steam_frame/build.sh` and installed with `FRAME_TITLE=SM3DLFrameVR tools/steam_frame/frame.sh install <package>`. Set its per-app rate to 90 before launch with `frame.sh refresh 90`. It draws both eyes every frame at 1,728 square. The table, its keys, the control map and the wear test are in VR_ARCHITECTURE.md (Eye budget decision and section 11).
 
-2026-11-24: the course HUD floats over the table's far edge now, as the game's own sprites in three groups, and the top-screen monitor is gone from the default (`hud_mode` floating, monitor or off; `hud_height`, `hud_distance`, `hud_scale` in `vr.ini`). How it's built is in VR_ARCHITECTURE.md, section 11, "The floating HUD". The atlas is one extra 1200x840 pass per new game frame (30 a second) plus its mip chain. I haven't got a GPU number for it on the Frame yet.
+2026-11-24: the course HUD floats over the table's far edge now, as the game's own sprites in three groups, and the top-screen monitor is gone from the default (`hud_mode` floating, monitor or off; `hud_height`, `hud_distance`, `hud_scale` in `vr.ini`). How it's built is in VR_ARCHITECTURE.md, section 11, "The floating HUD". The atlas is one extra 1200x840 pass per new game frame (30 a second) plus its mip chain.
+
+2026-11-25: the HUD groups show what they should now: coins with lives under them, the Star Medals with the reserve slot, and the timer (VR_ARCHITECTURE.md, "The floating HUD", has what was wrong). GPU per eye pass at 1,728 in 1-1, from the same run script's traces:
+
+| Build | Standing | Running |
+|---|---|---|
+| 0579724 (HUD with the lower screen in it, no strip) | 2.28 ms | 2.26 ms |
+| 1843f31 | 2.10 ms | 2.14 ms |
+
+Logic held 29.9 updates a second in both. One run each, so I wouldn't read much into the 0.1 to 0.2 ms between them; the fix didn't add anything to the eye passes. Both are above the 2.00 ms measured at 4343691 before the floating HUD and the per-model cache went in, and I haven't split that up.
 
 1-1 on the Frame with 4343691, forced eyes from a synthetic seated head (nobody wearing it), 10 s windows:
 

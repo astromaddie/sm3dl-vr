@@ -359,6 +359,8 @@ The pale translucent sheet over the near ground was fog. The eyes take the fog's
 
 Every world draw, translucent ones included, gets the four sides, the floor and a ceiling (`table_ceiling`, 0.6 m above the top). A dump from 1.5 m straight above shows nothing past the table. What looks like overhang at the near corners in the seated dumps is walls cut flush at the table's edge, seen in perspective from above.
 
+2026-11-25: the frozen cache's draws get the same cut. They're `WORLD` draws whose way back to world space is the cache's `(P_cap V_cap)^-1`, and `draw_list` composes the planes with it like any other draw. I checked it because the step walls at the start of 1-1, the slab past the left side and the ? block off the right side looked like they hung over. The first dump of a run now also writes the left eye with only the cached draws (`yaw0_cached.png`) and with only the live ones (`yaw0_live.png`). In 1-1's start frame the walls and the slab are live; the cache holds the ? block and a grass tuft. A dump from 1 m straight above with the cut on and off (`above`, `abovenoedge`, view `0:-90:0:0.5:-0.6`) shows the cut working: off, the left walls reach about 0.1 m further out and the rest of the course runs on past the square. On, what's left past the square is the walls' height in perspective. They're about 20 cm tall, cut flush at the side plane, and their tops are nearer the eye than the table top, so from the seat they lean out past the edge. The ? block floats above the right edge, inside the square. Nothing changed in the cut. A lower `table_ceiling` would cut tall walls lower, but that changes the look, so I've left it at 0.6.
+
 ### Game frames in VR (2026-11-24)
 
 The first builds drew all 60 guest frames a second in VR, and the game couldn't keep up: in 1-1 with the eyes on it ran 40 to 43 dispatches and 20 to 21.5 logic updates a second, 70% speed, where the flat build holds 59.8 and 29.9. One run took it apart in the same scene (10 s windows):
@@ -399,9 +401,19 @@ The groups, cropped from the atlas by 3DS pixel rectangles (`vr_xr.cpp`, render_
 
 | Group | Crop | Size at hud_scale 1 | Centre x |
 |---|---|---|---|
-| Left: coins, lives under them | top 0,0 84x34; strip 140,0 78x40 | 10.5 x 9.3 cm | -0.278 m |
+| Left: coins, lives under them | top: the coin counter's overlay draws (4,0 64x33 in 1-1); strip 140,0 78x40 | 9.8 x 9.1 cm | -0.281 m |
 | Middle: Star Medals and the reserve item | strip 0,0 134x40 | 16.8 x 5.0 cm | 0 |
-| Right: timer | top 300,0 100x34 | 12.5 x 4.3 cm | +0.268 m |
+| Right: timer | top: the timer's overlay draws (313,0 86x33 in 1-1) | 10.8 x 4.1 cm | +0.276 m |
+
+The top crops follow the counters (2026-11-25). Each frame, every overlay draw's extent on the screen goes through the atlas pass's quarter turn, and the small ones near the top are taken, left half for the coins and right half for the timer, with a pixel of margin. When the game hides the coin counter, as it does while Mario runs, the left group is just the lives. The strip crops stay fixed, since `course_hud_gpu.inc` puts each part at a fixed place along the strip (in 1-1 the medals are at 5 to 78, the reserve slot at 96 to 126, the lives at 157 to 208 and the level label at 225 to 286).
+
+What was wrong before 2026-11-25. The first build's groups took the lower screen's green bar and its level label, and the middle group never showed:
+
+- The lower screen draws into the same 400-row target as the top screen, so its draws came along with the top frame's (30 "hud" draws a frame instead of 5). The atlas drew the whole lower screen, stretched to 400 wide, under the counters, and the fixed crops cut "W1-1" and its bar in half. Draws whose viewport is the lower screen's are dropped from the frame now. That also keeps the reserve item's model, which is drawn on the lower screen, off the table.
+- The strip never reached the atlas. With `game_frames` 30 the skipped frame's lower transfer publishes no strip (nothing was drawn) a moment after the drawn one publishes it, before the headset reads it. The strip is taken at the transfer that publishes it (`vrl_lcd`) and held for 0.3 s.
+- Once it did, the atlas pass's scissor still cut it off: `draw_list` leaves it at the top screen's 720 rows. The strip draw sets its own now.
+
+Evidence: run `h2` of 1843f31, the atlas (`yaw0_hud.png`) and the HUD cropped from every eye dump at full resolution (`crops/`). A dump line gives the crops and whether the strip was in (`[vr-dump] <name>: hud strip 1, coins crop ...`).
 
 - 1.25 mm per 3DS pixel (`hud_scale` 1). The counters' digits are about 17 pixels tall, 21 mm, about 1.1 degrees from the seat, and a line of the counter is about 2.2 degrees. The floor I aimed for was 0.5 degrees a line.
 - The groups' top edges sit 0.14 m above the table top (`hud_height`), 0.03 m behind the far edge (`hud_distance`), so they're at the far edge's depth and don't fight the stereo. Each group turns about world up to face the head and leans back to face it (about 20 degrees at the default table). From the seat their lower edge is about 3 degrees above the far edge, clear of the table top; only scenery taller than about 14 cm right at the far edge sits behind them.
