@@ -66,6 +66,7 @@ void vr_cache_walk(const float view[12]) { vr_cache_walk_impl(view); }
 void vr_cache_span(uint32_t lo, uint32_t hi, uint32_t actor, int mode) { vr_cache_span_impl(lo, hi, actor, mode); }
 void vr_cache_insert(uint32_t at, uint32_t actor) { vr_cache_insert_impl(at, actor); }
 int vr_cache_state(uint32_t actor) { return vr_cache_state_impl(actor); }
+void vr_cache_measure_only() { vr_cache_measure_only_impl(); }
 void vr_cache_drop(uint32_t actor, bool woke) { vr_cache_drop_impl(actor, woke); }
 void vr_cache_log(uint32_t tick) { vr_cache_log_impl(tick); }
 } // namespace pica::gpu
