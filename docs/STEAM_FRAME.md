@@ -177,9 +177,40 @@ Standing at the start of 1-1 the JIT build holds 29.9 logic updates a second at 
 
 Where it goes now (`perf`, 10 s while running right): JIT'd code is 41% of all samples, spread over the vertex workers. On the command side `draw`'s fetch lambda is 6.7%, `shade_mapped` 4.7%, `gpu::triangle` 4.2%, `begin_draw` 3.3%. `top -H` shows the two busiest threads at about 42% each, so the command thread spends more than half of its 890 ms waiting, on the vertex workers' fork and join and on GPU fences in draw setup.
 
+## Speed path: the command thread (2026-11-24)
+
+The JIT notes above guessed the command thread spent half its time waiting. It didn't. There are two command threads (two guest threads that take turns under gsp's `gx_lock`), and each sat at about 42%, so together they were busy most of the time. With `SM3DL_FPS` a `cmd:` line every 5 s now splits it up (`tools/frame_speed.py`, `src/sm3dl_cmd_stats.h`): CPU time inside command lists, waking the vertex lanes, waiting for them, assembly, texture lookups, batch flushes (why, and their upload, record, submit and fence time) and table swaps.
+
+1-1, running right from the start, same route and seed as before, 5 s windows, before any change: 734 ms of CPU a second inside command lists out of 887 ms wall. Of the wait, fork was 35 ms, join 70 ms and the retirement fence 10 ms. The real cost was batch flushes, 5,600 a second and 370 ms of draw setup's 420: Mario's materials change the lighting and fog tables almost every draw, and `update_luts` sent the batch to the GPU before each change. 96% of all flushes were that. Nothing else in draw setup was big (texture lookups 24 ms).
+
+What I changed, each measured on the Frame in the same scene:
+
+- Table textures. Each version of the tables a batch uses gets its own texture from a small pool, and `DrawRec` remembers which one, so a change no longer flushes. The VR capture copies each version it sees. A frame now goes out in 5 batches instead of 133.
+- Lane fork and join. Lanes spin for 50 us (`SM3DL_VERTEX_SPIN_US`) before they sleep, and nobody makes a futex wake for a thread that isn't asleep. A draw is handed out in chunks from a shared counter; a lane that hasn't woken by the time the chunks are gone is told to skip, so the command thread only waits for chunks already being shaded, never for a lane to wake up.
+- The retirement fence is only waited on when it hasn't signalled. It made no difference: the waits that are left are real.
+- EX2 and LG2 in the JIT (a call to the same `std::exp2`/`std::log2` the interpreter uses). Bit for bit under qemu, 200,000 programs, 102,062 compiled, no differences. In 1-1 it doesn't change the interpreter's share: the 2,300 to 2,900 draws a second that still fall back are something else (BREAK, or a loop and call mix).
+- `SM3DL_PARALLEL_MIN` lets draws from that many vertices use the lanes (default 512, as before). At 128 nothing got faster (47.3 to 50.5 guest frames), so the default stays.
+- `SM3DL_VERTEX_GROUP` at 1024 instead of 192 traded 75 ms of fork and join for slower shading and came out even (41.7 to 44.7 guest frames against 41.1 to 44.1).
+
+| Build | Guest frames/s | Logic updates/s | Commands ms/s (CPU) | Draw setup | Vertices | Fork + join | List end (flush) | Fence |
+|---|---|---|---|---|---|---|---|---|
+| Start (86099b9 plus counters) | 41.1 to 44.1 | 20.5 to 21.9 | 881 to 887 (733 to 734) | 416 to 436 | 402 to 421 | 102 to 107 | 21 | 10 to 12 |
+| Table textures | 51.5 to 53.6 | 25.7 to 28.7 | 660 to 691 (561 to 601) | 89 to 100 | 512 to 532 | 102 to 104 | 145 to 158 | 25 to 84 |
+| Plus spinning lanes | 48.9 to 50.7 | 25.4 to 27.7 | 597 to 626 (582 to 603) | 81 to 87 | 458 to 488 | 81 to 95 | 152 to 166 | 128 to 156 |
+| Plus chunks, fence check, EX2/LG2 (19d3893) | 49.3 to 50.9 | 26.3 to 28.1 | 570 to 607 (546 to 577) | 85 to 88 | 428 to 463 | 35 to 40 | 162 to 169 | 122 to 143 |
+
+Same results: on the Frame with 19d3893, `--verify-shader-jit 100000 7` compiled 51,059 programs and compared 408,472 vertices with no differences, and `SM3DL_VERIFY_VERTEX=1` from boot through the opening, the World 1 map and into 1-1, running right, drew about 710 M vertices with no differences. The 8 ctest checks pass under qemu, and the VR-prepared `gpu.cpp` and `pica.cpp` compile for AArch64. The table change only changes when tables reach the GPU, and the 1-1 screenshots look as before.
+
+Standing at the start of 1-1 the final build holds 29.9 logic updates at 59.2 to 59.6 guest frames, with the command threads at 337 to 388 ms a second (505 before).
+
+Guest frames move a few per second between runs of the same build, so the spinning-lanes row being below the one above it is mostly that. Command lists plus the list-end flush went from about 905 ms a second to about 760, and draw setup plus fork and join from about 530 to 125. The guest still doesn't hold 60 frames running right, because the list-end flush now waits on the GPU: 9 to 12 fence waits a second at about 12 ms each, on a fence 64 submissions old. `SDL_QueryGPUFence` says it hasn't signalled, so the GPU really is that far behind at those moments. Before the change the same wait was 10 ms a second. My guess is the 7,000 table uploads a second (51 KB each, with their barriers) now sit in a few big command buffers, but I haven't measured GPU time yet.
+
 ## What's left on the speed path
 
-`SM3DL_VERTEX_GROUP` (vertices per woken worker, default 192) sets how big a draw has to be before it wakes more lanes; the split doesn't change results. With the JIT, waking a lane can cost more than shading a few hundred vertices, so a larger group may cut the join waits. Draw setup (`begin_draw`: surfaces, TEV and texture state, about 9 ms a guest frame) is now as big as shading and is the next thing to move off the command thread or overlap with the previous draw's shading. If both fall short, render at 30 guest frames a second on the Frame and let the VR side interpolate, which halves both.
+- The GPU side of the list-end flush: measure GPU time per batch, then cache table textures by content (the game switches between a handful of materials, so most of the 7,000 uploads a second are repeats) and keep the vertex buffer between batches instead of creating one per flush. Both cut CPU upload time (66 to 86 ms a second) as well.
+- Assembly and triangle setup, 80 to 86 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws.
+- The 2,300 to 2,900 interpreted draws a second on one command thread: find which flow construct they use.
+- If that still falls short with the VR build's extra work, render 30 guest frames a second on the Frame and let the VR side interpolate.
 
 ## What an AArch64 speed path needed (before the JIT)
 

@@ -560,21 +560,28 @@ void vr_end_draw(bool pushed) {
 // targets the capture touches for the first time
 void vr_before_draws(SDL_GPUCommandBuffer *cmd) {
     if (!vr::capturing && vr::draws.empty()) return;
-    SDL_GPUTexture *lut = nullptr;
+    // a batch can hold several versions of the tables (one texture each, DrawRec::lut)
+    std::vector<std::pair<SDL_GPUTexture *, SDL_GPUTexture *>> copies; // the batch's -> the capture's
     for (auto &d : vr::draws) {
         if (!d.pending) continue;
+        const bool in_batch = d.batch_index >= 0 && size_t(d.batch_index) < batch.size();
+        SDL_GPUTexture *source = in_batch && batch[size_t(d.batch_index)].lut ? batch[size_t(d.batch_index)].lut : lut_tex;
+        SDL_GPUTexture *lut = nullptr;
+        for (const auto &[from, to] : copies)
+            if (from == source) lut = to;
         if (!lut) {
             lut = make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
             SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
             SDL_GPUTextureLocation from{}, to{};
-            from.texture = lut_tex, to.texture = lut;
+            from.texture = source, to.texture = lut;
             SDL_CopyGPUTextureToTexture(copy, &from, &to, 256, 25, 1, false);
             SDL_EndGPUCopyPass(copy);
             vr::luts.push_back(lut);
+            copies.push_back({source, lut});
         }
         d.lut = lut;
         d.pending = false;
-        if (d.batch_index < 0 || size_t(d.batch_index) >= batch.size()) continue;
+        if (!in_batch) continue;
         const DrawRec &b = batch[size_t(d.batch_index)];
         d.fin.assign(vertices.begin() + b.first, vertices.begin() + b.first + b.count);
         for (Surface *s : {b.color, b.depth}) {

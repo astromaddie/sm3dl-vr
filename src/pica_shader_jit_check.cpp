@@ -61,7 +61,7 @@ struct Generator {
     ShaderSetup &s;
     uint32_t cursor = 0;     // main program
     uint32_t sub = 2048;     // subroutines live up here
-    bool rare_ops = false;   // EX2/LG2, which the JIT leaves to the interpreter
+    bool rare_ops = false;   // EX2/LG2 (the x86 JIT leaves them to the interpreter)
     uint32_t flow = 20;      // about 6 in `flow` instructions start a flow construct
 
     uint32_t arithmetic() {
@@ -163,7 +163,7 @@ int verify_shader_jit(unsigned programs, uint64_t seed) {
         }
         s.b = uint16_t(rng.next());
         Generator gen{rng, s};
-        gen.rare_ops = !rng.below(50);
+        gen.rare_ops = !rng.below(4);
         static const uint32_t flows[] = {7, 20, 60, 400};
         gen.flow = flows[rng.below(4)];
         gen.block(gen.cursor, 0, 4 + rng.below(40));

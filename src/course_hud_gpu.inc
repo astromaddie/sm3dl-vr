@@ -159,7 +159,7 @@ SDL_GPURenderPass *begin_course_overlay(SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer
 void draw_course_sprite(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const DrawRec &draw, uint32_t first) {
     SDL_GPUTextureSamplerBinding tex[4] = {
         {draw.tex[0], draw.samp[0]}, {draw.tex[1], draw.samp[1]}, {draw.tex[2], draw.samp[2]},
-        {lut_tex, nearest_clamp}};
+        {draw.lut ? draw.lut : lut_tex, nearest_clamp}};
     SDL_BindGPUFragmentSamplers(pass, 0, tex, 4);
     SDL_PushGPUVertexUniformData(cmd, 0, draw.depth_map, sizeof draw.depth_map);
     SDL_PushGPUFragmentUniformData(cmd, 0, &draw.fu, sizeof draw.fu);

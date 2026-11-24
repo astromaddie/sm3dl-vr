@@ -60,7 +60,7 @@ if(SM3DL_VR)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     tools/prepare_runtime.py tools/alon_runtime.py tools/coherent_pica_fast.py tools/coherent_timer.py
-    tools/vr_runtime.py)
+    tools/vr_runtime.py tools/frame_speed.py)
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/alon_runtime.py"
             "${UPSTREAM}/clockwork-master/runtime" "${RUNTIME}" ${SM3DL_VR_ARGS}

@@ -17,6 +17,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <compare>
 #include <cstdlib>
 #include <cstring>
@@ -107,6 +108,20 @@ public:
     void fcmp_s(unsigned n, unsigned m) { emit(0x1E202000 | m << 16 | n << 5); }
     void fcvtzs_ws(unsigned d, unsigned n) { emit(0x1E380000 | n << 5 | d); }
     void fmov_sw(unsigned d, unsigned n) { emit(0x1E270000 | n << 5 | d); }
+
+    // 64-bit forms, the stack and calls, for EX2 and LG2 (call_lane0)
+    void sub_sp(uint32_t imm12) { emit(0xD10003FF | imm12 << 10); }
+    void add_sp(uint32_t imm12) { emit(0x910003FF | imm12 << 10); }
+    void stp_q(unsigned t1, unsigned t2, unsigned rn, uint32_t offset) { emit(0xAD000000 | (offset / 16) << 15 | t2 << 10 | rn << 5 | t1); }
+    void ldp_q(unsigned t1, unsigned t2, unsigned rn, uint32_t offset) { emit(0xAD400000 | (offset / 16) << 15 | t2 << 10 | rn << 5 | t1); }
+    void stp_x(unsigned t1, unsigned t2, unsigned rn, uint32_t offset) { emit(0xA9000000 | (offset / 8) << 15 | t2 << 10 | rn << 5 | t1); }
+    void ldp_x(unsigned t1, unsigned t2, unsigned rn, uint32_t offset) { emit(0xA9400000 | (offset / 8) << 15 | t2 << 10 | rn << 5 | t1); }
+    void mov_imm64(unsigned rd, uint64_t value) {
+        emit(0xD2800000 | uint32_t(value & 0xffff) << 5 | rd);
+        for (unsigned shift = 16; shift < 64; shift += 16)
+            if ((value >> shift) & 0xffff) emit(0xF2800000 | (shift / 16) << 21 | uint32_t((value >> shift) & 0xffff) << 5 | rd);
+    }
+    void blr(unsigned rn) { emit(0xD63F0000 | rn << 5); }
 
     // Branches
     void b(Label &label) { use(label, 2); emit(0x14000000); }
@@ -534,6 +549,11 @@ private:
         case 0x0b: // FLR
             frintm4(0, a);
             break;
+        case 0x05: // EX2
+        case 0x06: // LG2
+            call_lane0(op == 0x05 ? exp2_lane : log2_lane, a);
+            dup4(0, 0, 0);
+            break;
         case 0x0e: // RCP
             fdiv_s(0, ONES, a);
             dup4(0, 0, 0);
@@ -632,6 +652,32 @@ private:
         }
         store(ins, mask, result);
         return true;
+    }
+
+    // EX2 and LG2 call the same libm functions as the interpreter (std::exp2, std::log2 of lane x),
+    // so they round the same. Everything live between instructions is caller-saved: the
+    // temporaries v16-v31, v7, x0-x2, w10-w12 and the return address; x9 and x13-x17 are dead.
+    static float exp2_lane(float x) { return std::exp2(x); }
+    static float log2_lane(float x) { return std::log2(x); }
+    void call_lane0(float (*fn)(float), unsigned source) {
+        constexpr uint32_t frame = 352;
+        dup_s(0, source, 0);
+        sub_sp(frame);
+        for (unsigned r = 16; r < 32; r += 2) stp_q(r, r + 1, 31, (r - 16) * 16);
+        str_q(ONES, 31, 256);
+        stp_x(0, 1, 31, 272);
+        stp_x(2, A0X, 31, 288);
+        stp_x(A0Y, CONDITIONS, 31, 304);
+        stp_x(30, 9, 31, 320);
+        mov_imm64(16, reinterpret_cast<uint64_t>(fn));
+        blr(16);
+        for (unsigned r = 16; r < 32; r += 2) ldp_q(r, r + 1, 31, (r - 16) * 16);
+        ldr_q(ONES, 31, 256);
+        ldp_x(0, 1, 31, 272);
+        ldp_x(2, A0X, 31, 288);
+        ldp_x(A0Y, CONDITIONS, 31, 304);
+        ldp_x(30, 9, 31, 320);
+        add_sp(frame);
     }
 
     void store(const ArithmeticInstruction &ins, uint32_t mask, unsigned value) {

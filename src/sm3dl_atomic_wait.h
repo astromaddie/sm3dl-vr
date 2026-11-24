@@ -46,3 +46,42 @@ inline void sm3dl_atomic_notify_one(std::atomic<T> &a) {
 #else
 #error "no atomic wait for this standard library"
 #endif
+
+// Spin for up to spin_ns, then sleep. `sleepers` counts the threads asleep on `a`, so a notifier
+// can skip the system call while the waiter is still spinning (sm3dl_wake). Both sides use
+// seq_cst, so either the notifier sees the sleeper or the sleeper sees the new value.
+#include <chrono>
+#include <cstdint>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+inline void sm3dl_cpu_relax() {
+#if defined(__aarch64__)
+    __asm__ volatile("yield");
+#elif defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
+template<class T>
+inline void sm3dl_spin_wait(const std::atomic<T> &a, T old, std::atomic<int> &sleepers, int64_t spin_ns) {
+    if (a.load(std::memory_order_acquire) != old) return;
+    if (spin_ns > 0) {
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 1;; ++i) {
+            sm3dl_cpu_relax();
+            if (a.load(std::memory_order_acquire) != old) return;
+            if ((i & 31) == 0 && std::chrono::steady_clock::now() - start >= std::chrono::nanoseconds(spin_ns)) break;
+        }
+    }
+    sleepers.fetch_add(1, std::memory_order_seq_cst);
+    while (a.load(std::memory_order_seq_cst) == old) sm3dl_atomic_wait(a, old, std::memory_order_seq_cst);
+    sleepers.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// after changing `a` with a seq_cst operation
+template<class T>
+inline void sm3dl_wake(std::atomic<T> &a, std::atomic<int> &sleepers) {
+    if (sleepers.load(std::memory_order_seq_cst)) sm3dl_atomic_notify_one(a);
+}
