@@ -53,10 +53,15 @@ inline __m128 shader_operand(const Vec4 &v, uint32_t selector, bool negate, bool
 // out when both operands are NaN, but the AArch64 JIT has to produce the same
 // one, so on AArch64 the operand order is fixed with asm. The dot product keeps
 // the order clang picked before it was pinned: (p2 + (p0 + p1)), then w + that.
+// On x86 the xbyak JIT sums a dot product as ((p1 + p0) + p2) + w, and ADDSS returns its first
+// operand when both are NaN, so the interpreter's scalar adds are pinned to that order with asm.
 #if SM3DL_SIMD_X86
 inline __m128 shader_mul_ps(__m128 a, __m128 b) { return _mm_mul_ps(a, b); }
 inline __m128 shader_add_ps(__m128 a, __m128 b) { return _mm_add_ps(a, b); }
-inline float shader_add_ss(float a, float b) { return a + b; }
+inline float shader_add_ss(float a, float b) {
+    __asm__("addss %1, %0" : "+x"(a) : "x"(b)); // a = a + b, a's NaN first
+    return a;
+}
 #else
 inline __m128 shader_mul_ps(__m128 a, __m128 b) {
     __m128 r;
@@ -201,8 +206,8 @@ void run_arithmetic(const ShaderSetup &s, uint32_t pc, uint32_t ins, Vec4 const 
         case 0x18: {
             const __m128 product = shader_multiply(a, b);
 #if SM3DL_SIMD_X86
-            float sum = shader_lane<0>(product) + shader_lane<1>(product) + shader_lane<2>(product);
-            if (op != 0x01) sum += shader_lane<3>(op == 0x02 ? product : b);
+            float sum = shader_add_ss(shader_add_ss(shader_lane<1>(product), shader_lane<0>(product)), shader_lane<2>(product));
+            if (op != 0x01) sum = shader_add_ss(sum, shader_lane<3>(op == 0x02 ? product : b));
 #else
             float sum = shader_add_ss(shader_lane<2>(product), shader_add_ss(shader_lane<0>(product), shader_lane<1>(product)));
             if (op != 0x01) sum = shader_add_ss(shader_lane<3>(op == 0x02 ? product : b), sum);

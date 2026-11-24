@@ -31,7 +31,9 @@ inline int64_t now() {
 }
 
 inline int64_t thread_cpu() {
-#if defined(CLOCK_THREAD_CPUTIME_ID)
+// MinGW defines the clock but has it in winpthreads, which this static build doesn't link: the
+// CPU column reads 0 on Windows, where these counters aren't used
+#if defined(CLOCK_THREAD_CPUTIME_ID) && !defined(_WIN32)
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;

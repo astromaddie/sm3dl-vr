@@ -33,12 +33,12 @@ def vr_gpu(source):
          '    if (!vbuf) std::erase_if(batch, [](const DrawRec &d) { return !d.vr_vbuf; });'),
         ('        SDL_GPUBufferBinding vb{vbuf, 0};\n        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);\n'
          '        SDL_GPUTextureSamplerBinding tex[4] = {\n'
-         '            {d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]}, {lut_tex, nearest_clamp}};\n'
+         '            {d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]}, {d.lut ? d.lut : lut_tex, nearest_clamp}};\n'
          '        SDL_BindGPUFragmentSamplers(pass, 0, tex, 4);\n'
          '        SDL_PushGPUVertexUniformData(cmd, 0, d.depth_map, sizeof d.depth_map);\n',
          '        SDL_GPUBufferBinding vb{d.vr_vbuf ? d.vr_vbuf : vbuf, 0};\n        SDL_BindGPUVertexBuffers(pass, 0, &vb, 1);\n'
          '        SDL_GPUTextureSamplerBinding tex[4] = {\n'
-         '            {d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]}, {d.vr_lut ? d.vr_lut : lut_tex, nearest_clamp}};\n'
+         '            {d.tex[0], d.samp[0]}, {d.tex[1], d.samp[1]}, {d.tex[2], d.samp[2]}, {d.vr_lut ? d.vr_lut : d.lut ? d.lut : lut_tex, nearest_clamp}};\n'
          '        SDL_BindGPUFragmentSamplers(pass, 0, tex, 4);\n'
          '        if (d.vr_vbuf) {\n'
          '            struct {\n                float depth[4];\n                float eye[16];\n            } u{};\n'

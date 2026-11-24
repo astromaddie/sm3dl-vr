@@ -1085,7 +1085,9 @@ void vr_cache_end_draw(bool drawn) {
 uint64_t alive_run = 0;
 size_t alive_sizes = 0;
 std::unordered_map<SDL_GPUTexture *, CachedTexture *> alive;
-// flush, before the batch's draws: the lighting and fog tables the cached draws were drawn with
+// flush, before the batch's draws: the lighting and fog tables the cached draws were drawn with.
+// A pending draw was kept from this batch, so its table texture (DrawRec::lut, one per version of
+// the tables, shared by content and reused once the batch is gone) still holds what it read.
 void vr_cache_before_draws(SDL_GPUCommandBuffer *cmd) {
     std::lock_guard lk(vrc::lock);
     for (auto &[actor, e] : vrc::entries)
@@ -1094,7 +1096,7 @@ void vr_cache_before_draws(SDL_GPUCommandBuffer *cmd) {
             d.lut = make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
             SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
             SDL_GPUTextureLocation from{}, to{};
-            from.texture = lut_tex, to.texture = d.lut;
+            from.texture = d.rec.lut ? d.rec.lut : lut_tex, to.texture = d.lut;
             SDL_CopyGPUTextureToTexture(copy, &from, &to, 256, 25, 1, false);
             SDL_EndGPUCopyPass(copy);
             d.lut_pending = false;
@@ -1175,7 +1177,7 @@ void vr_cache_emit(vrc::Entry &e, const vrc::Walk &walk, Surface *color, Surface
         r.first = 0, r.count = uint32_t(d.raw.size());
         r.match = 0, r.tris = 0, r.ifirst = 0, r.interpolated = false, r.hud_part = 0;
         r.pause_sprite = r.hide_pause_title = false;
-        r.vr_vbuf = d.vbuf, r.vr_lut = d.lut;
+        r.vr_vbuf = d.vbuf, r.vr_lut = d.lut, r.lut = d.lut; // the cache's own copy, not the pool's
         vrc::mat_mul(d.refit, m, r.vr_eye);
         batch.push_back(r);
         vrc::stats.inserted_draws++;
