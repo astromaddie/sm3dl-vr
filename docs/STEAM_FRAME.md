@@ -93,6 +93,7 @@ WSLg has no SDL_GPU backend, so real-GPU runs happen on Windows. This PC has an 
 - From an empty save: three OK dialogs, then B on "Would you like to activate StreetPass", OK on "did not activate", the title (A), file A, the substitute Mii note, about eight A presses through the opening, Right onto the 1-1 node, A. The save is formatted at the file select.
 - The first-run part isn't reliable unattended. In 2 of 4 attempts the game sat on the title with a blank lower screen after the StreetPass prompt and never took input again, once even with no presses at all during the blank phase. I don't know why yet.
 - So pass a seed: the `userdata` of a run that reached the World 1 map (made once, by hand or by a lucky script run). From a seed the route is the title, file A, the opening again (the save doesn't record it yet), the map and 1-1, and that worked both times I ran it.
+- `tools/vr_wide.sh` (milestone 2) uses the same route from a seed, but waits for the World 1 map camera to show up in the log instead of counting presses through the opening, and checks that 1-1's camera appeared before going on. All 7 of my runs with it on 2026-11-24 got into 1-1. It makes the game dir absolute so its cleanup finds the right exe; with a relative path the game kept running after the script ended.
 - `SM3DL_FPS=1` lines and `shot` screenshots are enough to follow it. For a stuck guest, a thread dump (`kernel::dump_threads`) showed the main thread in IPC and nothing blocked.
 
 ## Next steps for the Frame build
