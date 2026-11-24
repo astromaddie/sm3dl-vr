@@ -580,3 +580,231 @@ def gpu_opaque_variant(source, shader_path):
     return once(source, '    k.wdepth = k.has_depth && wbuffer; // the shader writes the depth (see pica.frag)\n',
                 '    k.wdepth = k.has_depth && wbuffer; // the shader writes the depth (see pica.frag)\n'
                 '    k.opaque = (u.misc[2] & 8) == 0; // no alpha test: the shader without its discard\n')
+
+
+SPEC_RUNTIME = r'''
+// ---- PICA fragment shader variants (src/sm3dl_pica_spec.inc, tools/pica_spec.py) ----
+// Each draw's setup (sm3dl_pica_spec_key) picks a variant: the specialised shader with that setup
+// written into its spec constants' default values, made the first time a pipeline needs it. The
+// driver folds the constants, so a variant only runs the stages, lights and table reads its draws
+// use. Variant 0 is the uber shader (SM3DL_PICA_SPEC=0, or if a variant can't be made).
+struct PicaSpecBlob {
+    const uint32_t *words;
+    size_t count;
+    std::vector<uint32_t> at; // per constant: the word that holds its default value
+};
+struct PicaSpecVariant {
+    std::array<int32_t, SM3DL_PICA_SPEC_COUNT> key{};
+    SDL_GPUShader *fs[4] = {}; // [opaque * 2 + wdepth]
+    bool failed[4] = {};
+};
+std::mutex pica_spec_lock;
+std::vector<PicaSpecVariant> pica_spec_variants(1);
+std::unordered_map<std::string, uint32_t> pica_spec_ids;
+const bool pica_spec_on = [] {
+    const char *e = std::getenv("SM3DL_PICA_SPEC");
+    return !(e && e[0] == '0');
+}();
+const bool pica_spec_log = std::getenv("SM3DL_FPS") != nullptr;
+
+// where each spec constant's default value sits (OpDecorate SpecId, then OpSpecConstant)
+PicaSpecBlob pica_spec_blob(const uint32_t *words, size_t count) {
+    PicaSpecBlob b{words, count, std::vector<uint32_t>(SM3DL_PICA_SPEC_COUNT, 0)};
+    std::unordered_map<uint32_t, uint32_t> spec_of; // result id -> SpecId
+    for (size_t i = 5; i < count;) {
+        const uint32_t n = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (n == 0) break;
+        if (op == 71 && n >= 4 && words[i + 2] == 1) spec_of[words[i + 1]] = words[i + 3]; // OpDecorate SpecId
+        if (op == 50 && n == 4) { // OpSpecConstant type id value
+            auto it = spec_of.find(words[i + 2]);
+            if (it != spec_of.end() && it->second < SM3DL_PICA_SPEC_COUNT) b.at[it->second] = uint32_t(i + 3);
+        }
+        i += n;
+    }
+    for (uint32_t w : b.at)
+        if (!w) b.count = 0; // a constant is missing: unusable
+    if (!b.count) LOG("spec: a shader blob lacks its constants, using the uber shader");
+    return b;
+}
+
+uint32_t pica_spec_variant(const FragUniforms &u) {
+    if (!pica_spec_on) return 0;
+    std::array<int32_t, SM3DL_PICA_SPEC_COUNT> key;
+    sm3dl_pica_spec_key(u, key.data());
+    std::string bytes(reinterpret_cast<const char *>(key.data()), sizeof key);
+    std::lock_guard lk(pica_spec_lock);
+    auto [it, fresh] = pica_spec_ids.try_emplace(std::move(bytes), uint32_t(pica_spec_variants.size()));
+    if (fresh) {
+        pica_spec_variants.emplace_back().key = key;
+        if (pica_spec_log) {
+            char text[SM3DL_PICA_SPEC_COUNT * 12];
+            size_t at = 0;
+            for (int i = 0; i < SM3DL_PICA_SPEC_COUNT && at + 12 < sizeof text; i++)
+                at += size_t(std::snprintf(text + at, sizeof text - at, i ? ",%d" : "%d", key[size_t(i)]));
+            LOG("spec: variant %u key %s", it->second, text);
+        }
+    }
+    return it->second;
+}
+
+// the fragment shader for a pipeline; uber picks the uber shader whatever the key says
+SDL_GPUShader *pica_fragment(const PipelineKey &k, bool uber = false) {
+    if (uber) return k.wdepth ? fs_pica_wdepth : fs_pica;
+    SDL_GPUShader *base = k.wdepth ? fs_pica_wdepth : fs_pica;
+    if (k.opaque && fs_pica_opaque && fs_pica_opaque_wdepth) base = k.wdepth ? fs_pica_opaque_wdepth : fs_pica_opaque;
+    if (!k.spec) return base;
+    static const PicaSpecBlob blobs[4] = {
+        pica_spec_blob(SM3DL_pica_spec, sizeof SM3DL_pica_spec / 4),
+        pica_spec_blob(SM3DL_pica_spec_wdepth, sizeof SM3DL_pica_spec_wdepth / 4),
+        pica_spec_blob(SM3DL_pica_spec_opaque, sizeof SM3DL_pica_spec_opaque / 4),
+        pica_spec_blob(SM3DL_pica_spec_opaque_wdepth, sizeof SM3DL_pica_spec_opaque_wdepth / 4)};
+    const int form = (k.opaque ? 2 : 0) + (k.wdepth ? 1 : 0);
+    std::lock_guard lk(pica_spec_lock);
+    if (k.spec >= pica_spec_variants.size()) return base;
+    PicaSpecVariant &v = pica_spec_variants[k.spec];
+    if (!v.fs[form] && !v.failed[form]) {
+        const PicaSpecBlob &b = blobs[form];
+        if (!b.count) {
+            v.failed[form] = true;
+            return base;
+        }
+        std::vector<uint32_t> words(b.words, b.words + b.count);
+        for (int i = 0; i < SM3DL_PICA_SPEC_COUNT; i++) words[b.at[size_t(i)]] = uint32_t(v.key[size_t(i)]);
+        SDL_GPUShaderCreateInfo info{};
+        info.code = reinterpret_cast<const Uint8 *>(words.data()), info.code_size = words.size() * 4;
+        info.entrypoint = "main";
+        info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+        info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+        info.num_samplers = 4;
+        info.num_uniform_buffers = 1;
+        v.fs[form] = SDL_CreateGPUShader(dev, &info);
+        if (!v.fs[form]) {
+            v.failed[form] = true;
+            LOG("spec: variant %u: %s", k.spec, SDL_GetError());
+        }
+    }
+    return v.fs[form] ? v.fs[form] : base;
+}
+
+'''
+
+
+SPEC_ASYNC = r'''
+SDL_GPUGraphicsPipeline *pipeline_now(const PipelineKey &k) {
+    std::string key(reinterpret_cast<const char *>(&k), sizeof k);
+    auto it = pipelines.find(key);
+    if (it != pipelines.end()) return it->second;
+    int64_t t0 = now_ns();
+    SDL_GPUGraphicsPipeline *p = pipeline_build(k);
+    pipelines[key] = p;
+    costs.pipelines++, costs.pipeline_ns += now_ns() - t0;
+    return p;
+}
+
+// A variant pipeline takes Turnip about 100 ms to build (the whole template goes through the
+// compiler before the constants fold away), so variants are built on a worker thread and a draw
+// uses the uber shader's pipeline until its variant is ready. Both give the same picture.
+// SM3DL_PICA_SPEC=sync builds them on the spot instead.
+const bool pica_spec_async = [] {
+    const char *e = std::getenv("SM3DL_PICA_SPEC");
+    return !(e && std::strcmp(e, "sync") == 0);
+}();
+std::mutex pica_spec_jobs_lock;
+std::condition_variable pica_spec_jobs_wake;
+std::deque<PipelineKey> pica_spec_jobs;
+std::unordered_set<std::string> pica_spec_queued;
+std::unordered_map<std::string, SDL_GPUGraphicsPipeline *> pica_spec_built; // by the worker, not yet taken
+std::unordered_map<std::string, SDL_GPUGraphicsPipeline *> pica_spec_live;  // command threads (they take turns)
+uint64_t pica_spec_built_count = 0, pica_spec_build_ns = 0;
+
+void pica_spec_worker() {
+    for (;;) {
+        PipelineKey k;
+        {
+            std::unique_lock lk(pica_spec_jobs_lock);
+            pica_spec_jobs_wake.wait(lk, [] { return !pica_spec_jobs.empty(); });
+            k = pica_spec_jobs.front();
+            pica_spec_jobs.pop_front();
+        }
+        const int64_t t0 = now_ns();
+        SDL_GPUGraphicsPipeline *p = pipeline_build(k);
+        const int64_t t = now_ns() - t0;
+        std::lock_guard lk(pica_spec_jobs_lock);
+        pica_spec_built[std::string(reinterpret_cast<const char *>(&k), sizeof k)] = p;
+        pica_spec_built_count++, pica_spec_build_ns += uint64_t(t);
+        if (pica_spec_log && (pica_spec_built_count & 31) == 0)
+            LOG("spec: %llu variant pipelines built in the background, %.0f ms each on average, %zu waiting",
+                (unsigned long long)pica_spec_built_count, pica_spec_build_ns / 1e6 / double(pica_spec_built_count),
+                pica_spec_jobs.size());
+    }
+}
+
+SDL_GPUGraphicsPipeline *pipeline(const PipelineKey &k) {
+    if (!k.spec || !pica_spec_async) return pipeline_now(k);
+    std::string key(reinterpret_cast<const char *>(&k), sizeof k);
+    auto it = pica_spec_live.find(key);
+    if (it != pica_spec_live.end()) return it->second;
+    {
+        std::lock_guard lk(pica_spec_jobs_lock);
+        auto b = pica_spec_built.find(key);
+        if (b != pica_spec_built.end()) {
+            SDL_GPUGraphicsPipeline *p = b->second;
+            pica_spec_built.erase(b);
+            pica_spec_live[key] = p;
+            return p;
+        }
+        if (pica_spec_queued.insert(key).second) {
+            static std::once_flag started;
+            std::call_once(started, [] { std::thread(pica_spec_worker).detach(); });
+            pica_spec_jobs.push_back(k);
+            pica_spec_jobs_wake.notify_one();
+        }
+    }
+    PipelineKey base = k;
+    base.spec = 0;
+    return pipeline_now(base);
+}
+'''
+
+
+def gpu_spec_variants(source, shader_path):
+    """Fragment shader variants per draw setup (tools/pica_spec.py). On the Frame the uber shader
+    was about 85% of GPU time in 1-1; each draw now gets a shader with only what its setup uses."""
+    import hashlib
+    from pathlib import Path
+    inc = Path(__file__).resolve().parent.parent / 'src' / 'sm3dl_pica_spec.inc'
+    recorded = inc.read_text(encoding='utf-8').splitlines()[1].split()[-1]
+    actual = hashlib.sha256(Path(shader_path).read_bytes()).hexdigest()
+    if recorded != actual:
+        raise ValueError(f'{inc} was built from another pica.frag; run tools/pica_spec.py again')
+    source = once(source, 'static_assert(sizeof(FragUniforms) == 1600, "must match the shader\'s uniform block");\n',
+                  'static_assert(sizeof(FragUniforms) == 1600, "must match the shader\'s uniform block");\n'
+                  '#include "sm3dl_pica_spec.inc"\n')
+    source = once(source, '#include <memory>\n',
+                  '#include <memory>\n#include <condition_variable>\n#include <mutex>\n#include <thread>\n')
+    source = once(source, 'stencil_zfail, stencil_zpass, stencil_read, stencil_write, has_depth, wdepth, opaque, pad[1];\n',
+                  'stencil_zfail, stencil_zpass, stencil_read, stencil_write, has_depth, wdepth, opaque, pad[1];\n'
+                  '    uint32_t spec; // fragment shader variant (pica_spec_variant), 0: the uber shader\n')
+    # pipeline() becomes pipeline_build() (no cache) plus pipeline_now() (the cache, as before) and
+    # pipeline(), which builds variant pipelines on a worker thread (SPEC_ASYNC)
+    source = once(source, 'SDL_GPUGraphicsPipeline *pipeline(const PipelineKey &k) {\n'
+                          '    std::string key(reinterpret_cast<const char *>(&k), sizeof k);\n'
+                          '    auto it = pipelines.find(key);\n'
+                          '    if (it != pipelines.end()) return it->second;\n'
+                          '    int64_t t0 = now_ns();\n',
+                  SPEC_RUNTIME + 'SDL_GPUGraphicsPipeline *pipeline_build(const PipelineKey &k) {\n')
+    source = once(source, '    SDL_GPUGraphicsPipeline *p = SDL_CreateGPUGraphicsPipeline(dev, &info);\n'
+                          '    if (!p) fatal("GPU pipeline: %s", SDL_GetError());\n'
+                          '    pipelines[key] = p;\n'
+                          '    costs.pipelines++, costs.pipeline_ns += now_ns() - t0;\n'
+                          '    return p;\n}\n',
+                  '    SDL_GPUGraphicsPipeline *p = SDL_CreateGPUGraphicsPipeline(dev, &info);\n'
+                  '    if (!p) fatal("GPU pipeline: %s", SDL_GetError());\n'
+                  '    return p;\n}\n' + SPEC_ASYNC)
+    source = once(source, '    info.vertex_shader = vs_pica, info.fragment_shader = k.wdepth ? fs_pica_wdepth : fs_pica;\n'
+                          '    if (k.opaque && fs_pica_opaque && fs_pica_opaque_wdepth)\n'
+                          '        info.fragment_shader = k.wdepth ? fs_pica_opaque_wdepth : fs_pica_opaque;\n',
+                  '    info.vertex_shader = vs_pica, info.fragment_shader = pica_fragment(k);\n')
+    return once(source, '    k.opaque = (u.misc[2] & 8) == 0; // no alpha test: the shader without its discard\n',
+                '    k.opaque = (u.misc[2] & 8) == 0; // no alpha test: the shader without its discard\n'
+                '    k.spec = pica_spec_variant(u);\n')

@@ -189,7 +189,9 @@ SDL_GPUGraphicsPipeline *replay_pipeline(const PipelineKey &k, uint32_t cull, in
     b.enable_color_write_mask = true;
     b.color_write_mask = k.color_mask;
     SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = vs_replay, info.fragment_shader = k.wdepth ? fs_pica_wdepth : fs_pica;
+    // the draw's own fragment shader variant; SM3DL_VR_REPLAY_UBER=1 replays with the uber shader
+    static const bool uber = std::getenv("SM3DL_VR_REPLAY_UBER") != nullptr;
+    info.vertex_shader = vs_replay, info.fragment_shader = pica_fragment(k, uber);
     info.vertex_input_state.vertex_buffer_descriptions = &vb;
     info.vertex_input_state.num_vertex_buffers = 1;
     info.vertex_input_state.vertex_attributes = attrs;
