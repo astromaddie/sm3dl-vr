@@ -277,3 +277,35 @@ What makes a frozen actor change, and what the cache does about it. The premise 
 | Replay identity, game camera, cached run | 0, 1, 3 and 1 differing pixels at the four points (start at tick 100, mid 130, ahead 240, far 370). The few pixels are on cached draws, which the capture keeps as raw triangles moved to the camera on the CPU where the frame drew them through `E` on the GPU | `report.json` per point |
 | Cached against live, same tick (`SM3DL_VR_CAPTURE_AT`, so both runs capture the same frame) | Same number of world draws and vertices at start and mid (338 and 348; 190,713 and 192,045), and within one draw at ahead and far. In the game camera's view and the orbit views 0.01 to 2.2% of the pixels differ by more than 8 levels. What differs: coins (they keep turning when drawn live and stand still in the cache, so a frozen coin can sit edge-on), one-pixel outlines on a few props, and the far waving flag | `cmp_<point>.png` (live, cached, difference x4) |
 
+## 10. Fragment shader variants and the per-eye GPU budget (2026-11-24)
+
+The integration merge (`c095052`) put the Frame speed work and the frozen-actor cache together without a textual conflict, but it wasn't sound as merged. The VR build stopped configuring: `vr_runtime.py` still looked for the old `{lut_tex, nearest_clamp}` binding that `frame_speed.py` had rewritten to the draw's own table texture. And the frozen cache copied its lighting and fog tables from `lut_tex`, the old single shared table, which with pooled per-version table textures is whatever version happened to be current at the flush, not the one the cached draw read. Both fixed in `f3e0580` (cached draws copy their own `DrawRec::lut`). Rechecked after the fix:
+
+| Test | Result |
+|---|---|
+| Replay identity, game camera, cache on | 1, 10, 1 and 4 differing pixels at the four points (before: 0, 1, 3, 1). The mid point's 10 are isolated pixels on one cached actor, one of them 142 levels off, the rest 2 to 4 |
+| Replay identity, cache off (`SM3DL_VR_FROZEN=live`) | 0 at all four points |
+| Cached against live, same ticks | 0.6 to 3.3% of pixels differ, 0.5 to 2.1% by more than 8 levels; a turning coin, outlines, an animating item. Cached actors are lit like live ones |
+| Check mode (`SM3DL_VR_FROZEN=check`) | Static actors within 0.4 units of their cache, movers caught (a Cheep Cheep 6,500 units off), as before |
+| Logic, the 622-tick script | Cached against plain: identical except tick 0 (load timing) and 449 (one of the two respawn outcomes). Check mode against plain: identical except 449 to 505, the respawn split. Same pattern as before |
+
+The fragment shader variants (STEAM_FRAME.md, "Speed path: fragment shader variants") serve the replay too: `replay_pipeline` takes the draw's variant from its pipeline key, so each eye's draws run the same specialised shaders as the flat frame, and the frozen cache's inserted draws keep the variant of the draw they were cached from. The comparison against the uber shader used exactly this path: the frame drawn with variants against its replay with `SM3DL_VR_REPLAY_UBER=1`, 0 differing pixels at the four points at 1x and 3x. The replay still builds its variant pipelines in place (they pair with the replay vertex stage), so a setup new to the replay stalls it once for about 95 ms on the Frame.
+
+What the eyes can cost. On the Frame, with variants, 1-1's main passes cost about 1.04 ms per guest frame at 240x400 and 5.0 ms at 720x1200 (STEAM_FRAME.md). As a line that's about 0.55 ms per frame plus 5.2 ns per pixel. The flat game's own GPU work is about 140 ms a second, which leaves about 850 ms a second for the eyes if the GPU runs flat out. If an eye frame shades like the flat frame per pixel:
+
+| Eye rate | Eye frames/s (two eyes) | GPU per eye frame | Pixels per eye | Square eye |
+|---|---|---|---|---|
+| 120 Hz | 240 | 3.5 ms | 0.57 M | 760x760 |
+| 90 Hz | 180 | 4.7 ms | 0.80 M | 890x890 |
+| 72 Hz | 144 | 5.9 ms | 1.03 M | 1,010x1,010 |
+| 60 Hz, reprojected to 120 | 120 | 7.1 ms | 1.25 M | 1,120x1,120 |
+
+A full-size eye (around 2,160 square, 4.7 M pixels) would be about 25 ms per eye frame, 6 s of GPU a second at 120 Hz, so the eyes won't fit at panel resolution even with the variants. That estimate is optimistic in one way and pessimistic in another. The table view draws more than the game camera: with frozen actors 1-1 has 340 to 360 world draws against about 80, and from above less of it is hidden, so overdraw goes up. On the other hand the 5.2 ns includes the flat frame's HUD and lower-screen passes, which the eyes don't redraw.
+
+What would make it fit, best first:
+
+- Render the eyes at about 760 to 890 pixels square and upscale. That's 6 to 8 times the 3DS's top screen per eye, close to the pixel count of the 3x desktop mode, and it fits 120 or 90 Hz on these numbers.
+- Render the eyes at 60 Hz (the game makes 60 guest frames, logic is 30) and let the compositor reproject to 120. That doubles the budget per eye frame, to about 1,100 square.
+- Fixed foveation. Adreno has fragment density maps, but SDL_GPU doesn't expose them, so it'd be a Vulkan-level patch under SDL. At a typical 30 to 50% fewer shaded pixels it buys about one step in the table above, not panel resolution.
+
+I'd measure the replay itself next (two eyes at 760 square on the Frame, through the same trace), since the overdraw of the table view is the biggest unknown here.
