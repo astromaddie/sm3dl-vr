@@ -31,12 +31,15 @@
 //   camera every 300 ticks. "off" also answers "in range"
 //   to every call, so nothing is clipped. That changes game logic (clipped actors don't move); it's
 //   for measuring what clipping hides, never for play.
-// SM3DL_VR_FROZEN=0
-//   Turns off the frozen-draw rule, which is on by default in VR builds. When the clipping judge
-//   clips an actor, startClipped (0x2795c0) asks for the actor to leave both the scene (movement
-//   and animation, 0x252b04) and the draw (0x250f94). The rule drops only the draw request, so a
-//   clipped actor stays on the table in its last pose and doesn't move, and drops endClipped's
-//   matching draw reconnect (0x250f7c from 0x2797f4) for the same actor. Logic is untouched.
+// SM3DL_VR_FROZEN=0|log
+//   0 turns off the frozen-draw rule, which is on by default in VR builds. log also logs each
+//   actor it keeps drawn, once: its name, class (vtable) and the start of the actor and its draw
+//   info.
+//   When the clipping judge clips an actor, startClipped (0x2795c0) asks for the actor to leave
+//   both the scene (movement and animation, 0x252b04) and the draw (0x250f94). The rule drops only
+//   the draw request, so a clipped actor stays on the table in its last pose and doesn't move, and
+//   drops endClipped's matching draw reconnect (0x250f7c from 0x2797f4) for the same actor. Logic
+//   is untouched.
 #include "frontend/frontend.h"
 #include "log.h"
 #include "memory.h"
@@ -103,8 +106,8 @@ struct Clip {
 // the frozen-draw rule: actors whose draw disconnect was dropped, so their endClipped reconnect
 // must be dropped too
 struct Frozen {
-    bool on = true;
-    std::vector<uint32_t> kept;
+    bool on = true, log = false;
+    std::vector<uint32_t> kept, seen;
     uint32_t dropped = 0, reconnects_dropped = 0, other = 0;
 } frozen;
 
@@ -158,7 +161,7 @@ void init() {
         clip.mode = std::strcmp(e, "off") == 0 ? 2 : 1;
         LOG("vr: clipping probe %s", clip.mode == 2 ? "off (nothing clipped; logic changes)" : "log");
     }
-    if (const char *e = std::getenv("SM3DL_VR_FROZEN")) frozen.on = std::strcmp(e, "0") != 0;
+    if (const char *e = std::getenv("SM3DL_VR_FROZEN")) frozen.on = std::strcmp(e, "0") != 0, frozen.log = std::strcmp(e, "log") == 0;
     LOG("vr: clipped actors %s", frozen.on ? "stay drawn, frozen" : "are hidden (the game's rule)");
     if (const char *e = std::getenv("SM3DL_VR_STATE")) {
         state.csv = std::fopen(e, "wb");
@@ -459,11 +462,33 @@ static bool frozen_forget(uint32_t actor) {
     frozen.kept.erase(it);
     return true;
 }
+// the actor's name from its placement (actor+0x10), "" if there's none
+static std::string actor_name(uint32_t actor) {
+    std::string name;
+    for (uint32_t i = 0, n = rd(actor + 0x10); n && i < 64 && mem::is_committed(n + i); i++) {
+        char c = char(*mem::ptr(n + i));
+        if (!c) break;
+        name += c;
+    }
+    return name;
+}
 extern "C" void f_00250f94(Ctx *RECOMP_RESTRICT ctx) {
     init();
     uint32_t actor = ctx->r[0];
     if (frozen.on && ctx->r[14] == 0x0027968cu) {
         if (std::find(frozen.kept.begin(), frozen.kept.end(), actor) == frozen.kept.end()) frozen.kept.push_back(actor);
+        if (frozen.log && std::find(frozen.seen.begin(), frozen.seen.end(), actor) == frozen.seen.end()) {
+            frozen.seen.push_back(actor);
+            auto words = [](uint32_t a, int n) {
+                std::string s;
+                char buf[16];
+                for (int i = 0; i < n; i++) std::snprintf(buf, sizeof buf, " %08x", rd(a + 4 * uint32_t(i))), s += buf;
+                return s;
+            };
+            uint32_t info = rd(actor + 0x18), draw = info ? rd(info + 0x18) : 0;
+            LOG("vr: frozen actor %08x '%s' tick %u vt %08x |%s | info%s | draw%s", actor, actor_name(actor).c_str(),
+                rd(TICKS), rd(actor), words(actor, 40).c_str(), info ? words(info, 12).c_str() : "", draw ? words(draw, 16).c_str() : "");
+        }
         frozen.dropped++;
         return;
     }
