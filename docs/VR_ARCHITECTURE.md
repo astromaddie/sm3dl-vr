@@ -112,6 +112,8 @@ B. A console strip on the near edge of the table. The touch screen lies as a pan
 
 C. No permanent screen. The panel appears only when the game needs touch: a pause or menu scene, or any non-course scene with bottom-screen draws (the port already scans for these, `src/course_touch_scan.inc`). It shows in front of the table and goes away afterwards. Everything else stays on buttons: the reserve item on D-pad Up, which already exists. This is the cleanest view, but it depends on the scene detection being right, and anything that needs a tap mid-course has to have a button.
 
+Decided (2026-11-24): C, with A as a toggle. The touch panel shows only when the game needs touch; a setting moves it onto the left controller instead. The gameplay information the bottom screen carries during a course (reserve item, coins, lives, Star Medals and the like) moves up onto a floating HUD in the play space, so nothing needs a glance down in play.
+
 My lean is C with A as the fallback toggle, but this is the user's call.
 
 ### 4.5 Build order
