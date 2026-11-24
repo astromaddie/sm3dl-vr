@@ -596,10 +596,16 @@ SDL_GPUGraphicsPipeline *eye_pipeline(const PipelineKey &k, uint32_t cull) {
 }
 
 std::shared_ptr<Frame> eye_frame;     // the frame this eye frame draws
-std::vector<SDL_GPUGraphicsPipeline *> eye_pipes;
+std::vector<SDL_GPUGraphicsPipeline *> eye_pipes, hud_pipes;
+// the HUD atlas (vr_live.h): built once per new frame while the floating HUD is on
+std::atomic<bool> hud_on{false};
 SDL_GPUTexture *hud_tex = nullptr, *hud_depth = nullptr;
 uint32_t hud_w = 0, hud_h = 0;
 uint64_t hud_serial = 0;
+bool hud_has_strip = false;
+SDL_GPUTexture *strip_last = nullptr; // the course strip, held over frames that don't publish one
+int64_t strip_at = 0;
+SDL_GPUSampler *hud_sampler = nullptr; // trilinear: the panels are seen smaller than their texels
 int hud_rot = 1; // quarter turns from the rotated top target to an upright HUD
 struct EyeStats {
     uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0;
@@ -649,11 +655,18 @@ void init_headset() {
     fill_tex = make_texture(1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
     if (!back_pipe || !fill_pipe || !fill_tex) LOG("vr: sky fill: %s", SDL_GetError());
+    SDL_GPUSamplerCreateInfo si{};
+    si.min_filter = si.mag_filter = SDL_GPU_FILTER_LINEAR;
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    si.min_lod = 0, si.max_lod = 16;
+    hud_sampler = SDL_CreateGPUSampler(dev, &si);
     std::thread(pl_worker).detach();
 }
 
+// hud: the HUD atlas pass, the 2D and overlay draws in the game's own clip space with hud_pipes
 void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &f, int kind_mask, const double *world,
-               const double *sky, uint32_t w, uint32_t h, const double *edges = nullptr) {
+               const double *sky, uint32_t w, uint32_t h, const double *edges = nullptr, bool hud = false) {
     SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
     SDL_Rect sc{0, 0, int(w), int(h)};
     SDL_SetGPUViewport(pass, &vp);
@@ -665,7 +678,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         if (!((kind_mask >> d.kind) & 1)) continue;
         if (dbg_draw >= 0 && int(i) != dbg_draw) continue;
         if (dbg_translucent && !(d.key.blend && !d.key.depth_write)) continue;
-        SDL_GPUGraphicsPipeline *p = eye_pipes[i];
+        SDL_GPUGraphicsPipeline *p = hud ? hud_pipes[i] : eye_pipes[i];
         if (!p) {
             stats.waiting++;
             continue;
@@ -706,7 +719,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
             for (int k = 0; k < 4; k++) u.floor_plane[k] = float(fo[k]), u.ceiling_plane[k] = float(fo[4 + k]);
         }
         double e[16];
-        if (d.kind == HUD) {
+        if (d.kind == HUD || hud) {
             // the rotated top target to an upright picture: quarter turns in clip space
             static const double R[4][16] = {
                 {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
@@ -807,30 +820,76 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
         }
     }
     // pipelines, once per eye frame (both eyes use the same)
+    const bool hud_on = vrl::hud_on.load(std::memory_order_relaxed);
     vrl::eye_pipes.assign(f.draws.size(), nullptr);
-    for (size_t i = 0; i < f.draws.size(); i++) vrl::eye_pipes[i] = vrl::eye_pipeline(f.draws[i].key, f.draws[i].cull);
-    // the HUD picture: the frame's 2D draws, upright, on a clear background
-    if (f.hud && f.tw && f.th && vrl::hud_serial != f.serial) {
+    vrl::hud_pipes.assign(f.draws.size(), nullptr);
+    for (size_t i = 0; i < f.draws.size(); i++) {
+        const vrl::LiveDraw &d = f.draws[i];
+        if (d.kind != vrl::HUD) vrl::eye_pipes[i] = vrl::eye_pipeline(d.key, d.cull); // overlay: the dumps' picture
+        if (hud_on && (d.kind == vrl::HUD || d.kind == vrl::OVERLAY)) {
+            // into the transparent atlas: alpha accumulates as source-over (src factor one), so
+            // the atlas comes out premultiplied, as course_hud_gpu.inc's own strip does
+            PipelineKey k = d.key;
+            if (k.blend) k.blend_cfg = (k.blend_cfg & 0xf0ffffffu) | (1u << 24);
+            vrl::hud_pipes[i] = vrl::eye_pipeline(k, d.cull);
+        }
+    }
+    // the HUD atlas: the top screen's 2D and overlay draws re-rendered at HUD_SCALE (the course's
+    // counters are overlay draws, perspective sprites without a depth test; its 2D draws are fades),
+    // and the lower screen's course strip under them
+    if (hud_on && f.tw && f.th && vrl::hud_serial != f.serial) {
         vrl::hud_serial = f.serial;
-        const bool turn = vrl::hud_rot & 1;
-        const uint32_t w = turn ? f.th : f.tw, h = turn ? f.tw : f.th;
-        if (w != vrl::hud_w || h != vrl::hud_h) {
-            if (vrl::hud_tex) SDL_ReleaseGPUTexture(dev, vrl::hud_tex);
-            if (vrl::hud_depth) SDL_ReleaseGPUTexture(dev, vrl::hud_depth);
-            vrl::hud_tex = vr_live_make_target(w, h, false);
+        constexpr uint32_t w = HUD_TOP_W * HUD_SCALE, top_h = HUD_TOP_H * HUD_SCALE;
+        constexpr uint32_t h = top_h + HUD_STRIP_H * HUD_SCALE;
+        if (!vrl::hud_tex) {
+            SDL_GPUTextureCreateInfo ti{};
+            ti.type = SDL_GPU_TEXTURETYPE_2D, ti.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            ti.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            ti.width = w, ti.height = h, ti.layer_count_or_depth = 1, ti.num_levels = 6;
+            vrl::hud_tex = SDL_CreateGPUTexture(dev, &ti);
             vrl::hud_depth = vr_live_make_target(w, h, true);
             vrl::hud_w = w, vrl::hud_h = h;
+            if (!vrl::hud_tex) LOG("vr: hud atlas: %s", SDL_GetError());
         }
-        SDL_GPUColorTargetInfo ct{};
-        ct.texture = vrl::hud_tex, ct.clear_color = {0, 0, 0, 0};
-        ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
-        SDL_GPUDepthStencilTargetInfo dt{};
-        dt.texture = vrl::hud_depth, dt.clear_depth = 1, dt.clear_stencil = 0;
-        dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
-        dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
-        vrl::draw_list(pass, cmd, f, 1 << vrl::HUD, nullptr, nullptr, w, h);
-        SDL_EndGPURenderPass(pass);
+        // the strip publishes only on lower-screen frames that drew it: hold the last for a moment
+        SDL_GPUTexture *strip = course_hud_frame();
+        const int64_t t = now_ns();
+        if (strip) vrl::strip_last = strip, vrl::strip_at = t;
+        else if (t - vrl::strip_at > 300000000) vrl::strip_last = nullptr;
+        strip = vrl::strip_last;
+        if (vrl::hud_tex) {
+            SDL_GPUColorTargetInfo ct{};
+            ct.texture = vrl::hud_tex, ct.clear_color = {0, 0, 0, 0};
+            ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
+            SDL_GPUDepthStencilTargetInfo dt{};
+            dt.texture = vrl::hud_depth, dt.clear_depth = 1, dt.clear_stencil = 0;
+            dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+            dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+            SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
+            vrl::draw_list(pass, cmd, f, (1 << vrl::HUD) | (1 << vrl::OVERLAY), nullptr, nullptr, w, top_h, nullptr, true);
+            if (strip && vrl::panel_pipe) {
+                // the strip texture is in the PICA's rotated orientation (160 x 1176): its rows run
+                // along the strip and its columns up it, so the unit quad takes a quarter turn
+                SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
+                SDL_SetGPUViewport(pass, &vp);
+                SDL_BindGPUGraphicsPipeline(pass, vrl::panel_pipe);
+                const float sw = 2.0f * HUD_STRIP_W * HUD_SCALE / w, sh = 2.0f * HUD_STRIP_H * HUD_SCALE / h;
+                const float cx = -1 + sw / 2, cy = -1 + sh / 2;
+                struct {
+                    float mvp[16];
+                    float uv[4];
+                } vu = {{0, -sw, 0, cx, sh, 0, 0, cy, 0, 0, 1, 0, 0, 0, 0, 1}, {0, 0, 1, 1}};
+                float fu[8] = {0, 1, 0, 0, 0, 0, 0, 0};
+                SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
+                SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
+                SDL_GPUTextureSamplerBinding b{strip, linear_clamp};
+                SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+                SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+            }
+            SDL_EndGPURenderPass(pass);
+            SDL_GenerateMipmapsForGPUTexture(cmd, vrl::hud_tex);
+            vrl::hud_has_strip = strip != nullptr;
+        }
     }
     info.valid = true;
     info.serial = f.serial;
@@ -839,9 +898,17 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     info.have_camera = f.have_camera;
     std::memcpy(info.pau, f.pau, sizeof info.pau);
     std::memcpy(info.clear, f.clear, sizeof info.clear);
-    info.hud_tex = f.hud ? vrl::hud_tex : nullptr;
+    info.hud_tex = hud_on ? vrl::hud_tex : nullptr;
     info.hud_w = vrl::hud_w, info.hud_h = vrl::hud_h;
+    info.hud_strip = vrl::hud_has_strip;
     return info;
+}
+
+void vr_live_hud(bool on) {
+    vrl::hud_on = on;
+    // the course strip (course_hud_gpu.inc) is built while this is set; no centred pause menu,
+    // the pause stays on the flat panels in the headset
+    if (on) enable_course_hud(true, false);
 }
 
 // one eye: the table (world and sky through E) when `world` is set, then the panels
@@ -896,7 +963,8 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
                            p.color[0], p.color[1], p.color[2], p.color[3]};
             SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
             SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
-            SDL_GPUTextureSamplerBinding b{p.tex ? p.tex : dummy_tex, linear_clamp};
+            SDL_GPUTextureSamplerBinding b{p.tex ? p.tex : dummy_tex,
+                                           p.mip && vrl::hud_sampler ? vrl::hud_sampler : linear_clamp};
             SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
             SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
         }
