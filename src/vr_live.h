@@ -76,6 +76,15 @@ void vr_live_sky_fill(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *top, float weig
 void vr_live_debug(int kind_mask, int draw, bool translucent);
 std::vector<int> vr_live_translucent();
 void vr_live_end();
+// the theatre: set before vr_live_begin while it shows (the game's 2D draws then get eye pipelines)
+void vr_live_theatre_on(bool on);
+// one eye's picture of the newest frame for the theatre screen (upright, w x h): the game's own
+// view from an eye `eye` (-1 left, +1 right, 0 centre) of a pair whose pictures meet at `zero` game
+// units in front of the game camera and are 2 sep (NDC) apart far away. False: no frame yet.
+bool vr_live_theatre(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
+                     int eye, double sep, double zero, const float clear[4]);
+// a flat black at alpha a over a whole target (the fades between views)
+void vr_live_tint(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, uint32_t w, uint32_t h, float a);
 // the newest top or lower screen image, upright; null before the first
 SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h);
 // counters since the last call, for the [vr-perf] line

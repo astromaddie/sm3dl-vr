@@ -87,6 +87,7 @@ struct LiveDraw {
     SDL_GPUBuffer *vbuf = nullptr; // a cached actor's vertices (pinned); null: the frame's own
     uint32_t first = 0, count = 0;
     double w[16] = {};              // clip -> world (WORLD), clip -> camera-centred world (SKY), unused (HUD)
+    double proj[16] = {};           // its own P (all zero: none), for the theatre's eye offset in view space
     int batch_index = -1;           // while its batch hasn't gone out
     bool fog = false;
     uint8_t src = 0;                // where its camera came from: 1 its walk, 2 the jump's, 3 the last walk
@@ -251,6 +252,7 @@ void vrl_note_key(const PipelineKey &k) {
             v[15] = 1;
             vrl::mat4_mul(pd, v, pv);
             if (vrl::mat4_inv(pv, d.w)) d.kind = vrl::WORLD;
+            std::memcpy(d.proj, pd, sizeof d.proj);
             std::memcpy(vrl::walk_pau, walk->pau, sizeof vrl::walk_pau);
             vrl::walk_pau_ok = walk->pau_ok;
         }
@@ -651,6 +653,13 @@ uint64_t hud_serial = 0;
 bool hud_has_strip = false;
 float hud_left[4] = {}, hud_right[4] = {}; // the corner counters' crops (x, y, w, h; w 0: none)
 SDL_GPUSampler *hud_sampler = nullptr; // trilinear: the panels are seen smaller than their texels
+// the theatre (vr_live_theatre): the game's own view per eye, so its 2D draws get eye pipelines too
+std::atomic<bool> theatre_on{false};
+SDL_GPUGraphicsPipeline *tint_pipe = nullptr; // a flat premultiplied colour over a whole target (fades)
+struct Theatre {
+    double sx = 0;        // the picture's shift for this eye, in NDC x (upright)
+    double move[4] = {};  // the points' offset in the game's view space for this eye
+};
 int hud_rot = 1; // quarter turns from the rotated top target to an upright HUD
 const double hud_rot_m[4][16] = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
                                  {0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
@@ -695,6 +704,12 @@ void init_headset() {
     info.depth_stencil_state.enable_depth_write = false;
     color.blend_state.enable_blend = false;
     back_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
+    // a fade to black over a whole eye: premultiplied blend, no depth
+    color.blend_state.enable_blend = true;
+    info.target_info.has_depth_stencil_target = false;
+    tint_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
+    info.target_info.has_depth_stencil_target = true;
+    color.blend_state.enable_blend = false;
     // the fill's own update: premultiplied blend into the 1x1 target, no depth. Half floats, so a
     // small step each frame isn't rounded away as it would be in 8 bits.
     color.blend_state.enable_blend = true;
@@ -762,7 +777,8 @@ bool outside(const LiveDraw &d, const VrArea &a) {
     return a.fade_on && (y + r < -(a.below + a.fade) || y - r > a.above + a.fade);
 }
 void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &f, int kind_mask, const double *world,
-               const double *sky, uint32_t w, uint32_t h, const VrArea *area = nullptr, int set = 0) {
+               const double *sky, uint32_t w, uint32_t h, const VrArea *area = nullptr, int set = 0,
+               const Theatre *theatre = nullptr) {
     const bool hud = set == 1, rims = set == 2;
     SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
     SDL_Rect sc{0, 0, int(w), int(h)};
@@ -826,7 +842,25 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
             for (int k = 0; k < 4; k++) u.floor_plane[k] = float(fo[k]), u.ceiling_plane[k] = float(fo[4 + k]);
         }
         double e[16];
-        if (d.kind == HUD || hud) {
+        if (theatre) {
+            // the game's own view, upright, from this eye: E = S R P T P^-1, with T the eye's
+            // offset in the draw's view space and S the picture's shift. The 2D draws, the shadow
+            // quads and the overlay (counters, fades) stay on the screen plane (R alone).
+            const double *r = hud_rot_m[hud_rot];
+            const bool scene = d.kind == WORLD || d.kind == SKY || d.kind == BACKDROP;
+            double pinv[16];
+            if (scene && std::fabs(d.proj[12]) + std::fabs(d.proj[13]) + std::fabs(d.proj[14]) + std::fabs(d.proj[15]) > 0 &&
+                mat4_inv(d.proj, pinv)) {
+                double t[16] = {1, 0, 0, theatre->move[0], 0, 1, 0, theatre->move[1], 0, 0, 1, theatre->move[2], 0, 0, 0, 1};
+                double pt[16], ptp[16];
+                mat4_mul(d.proj, t, pt);
+                mat4_mul(pt, pinv, ptp);
+                mat4_mul(r, ptp, e);
+                for (int k = 0; k < 4; k++) e[k] += theatre->sx * e[12 + k];
+            } else {
+                std::memcpy(e, r, sizeof e);
+            }
+        } else if (d.kind == HUD || hud) {
             // the rotated top target to an upright picture: quarter turns in clip space
             std::memcpy(e, hud_rot_m[hud_rot], sizeof e);
         } else if (d.kind == SHADE) {
@@ -962,13 +996,15 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     }
     // pipelines, once per eye frame (both eyes use the same)
     const bool hud_on = vrl::hud_on.load(std::memory_order_relaxed);
+    const bool theatre_on = vrl::theatre_on.load(std::memory_order_relaxed);
     vrl::eye_pipes.assign(f.draws.size(), nullptr);
     vrl::hud_pipes.assign(f.draws.size(), nullptr);
     vrl::rim_pipes.assign(f.draws.size(), nullptr);
     for (size_t i = 0; i < f.draws.size(); i++) {
         const vrl::LiveDraw &d = f.draws[i];
         // overlay: the dumps' picture. The shadow quads are stretched, so they don't cull
-        if (d.kind != vrl::HUD) vrl::eye_pipes[i] = vrl::eye_pipeline(d.key, d.kind == vrl::SHADE ? 0 : d.cull);
+        if (d.kind != vrl::HUD || theatre_on)
+            vrl::eye_pipes[i] = vrl::eye_pipeline(d.key, d.kind == vrl::SHADE || d.kind == vrl::HUD ? 0 : d.cull);
         if (vrl::fade_pipe && d.kind == vrl::WORLD && d.key.blend && !d.key.depth_write && d.key.has_depth &&
             d.key.depth_test && !d.key.stencil) {
             // the same draw with its own depth test, writing depth and no colour
@@ -1228,6 +1264,89 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
 }
 
 void vr_live_end() { vrl::eye_frame.reset(); }
+
+void vr_live_theatre_on(bool on) { vrl::theatre_on = on; }
+
+// The theatre: the newest frame as the game drew it (upright, every kind in frame order), from
+// one eye of a camera pair centred on the game's. Its eyes sit apart in the game's view so that a
+// point `zero` units in front of the game camera lands at the same place in both pictures, and
+// each picture is shifted by `sep` (NDC) so that far away the pictures are 2 sep apart, which on
+// the screen is the wearer's eye separation: the scene sits behind the screen out to infinity.
+bool vr_live_theatre(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
+                     int eye, double sep, double zero, const float clear[4]) {
+    if (!vrl::eye_frame) return false;
+    const vrl::Frame &f = *vrl::eye_frame;
+    vrl::Theatre th;
+    // the game's view axes, from a world draw's P: which view axis moves the upright picture
+    // sideways, and which way is in front of the camera
+    const double *r = vrl::hud_rot_m[vrl::hud_rot];
+    const vrl::LiveDraw *ref = nullptr;
+    for (const vrl::LiveDraw &d : f.draws)
+        if (d.kind == vrl::WORLD && std::fabs(d.proj[12]) + std::fabs(d.proj[13]) + std::fabs(d.proj[14]) + std::fabs(d.proj[15]) > 0) {
+            ref = &d;
+            break;
+        }
+    if (ref && eye && sep > 0 && zero > 0) {
+        double rp[16];
+        vrl::mat4_mul(r, ref->proj, rp);
+        auto col = [&](int c, double out[4]) {
+            for (int k = 0; k < 4; k++) out[k] = rp[k * 4 + c];
+        };
+        double ax[4], ay[4], az[4], o[4];
+        col(0, ax), col(1, ay), col(2, az), col(3, o);
+        const double fwd = az[3] > 0 ? 1 : -1; // w grows in front of the camera
+        double u0[4];
+        for (int k = 0; k < 4; k++) u0[k] = az[k] * fwd * zero + o[k];
+        // the axis that moves the picture sideways the most, and by how much in NDC per unit
+        const bool use_x = std::fabs(ax[0]) >= std::fabs(ay[0]);
+        const double *a = use_x ? ax : ay;
+        const double per_unit = u0[3] > 1e-6 ? a[0] / u0[3] : 0;
+        if (std::fabs(per_unit) > 1e-9) {
+            // the pair's half separation, so that at `zero` the offset undoes the shift
+            const double half = sep / std::fabs(per_unit);
+            const double dir = (per_unit > 0 ? 1 : -1) * (eye < 0 ? 1 : -1); // the left eye's points go right
+            th.move[use_x ? 0 : 1] = dir * half;
+            th.sx = eye < 0 ? -sep : sep;
+        }
+    }
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = color, ct.clear_color = {clear[0], clear[1], clear[2], 1};
+    ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPUDepthStencilTargetInfo dt{};
+    dt.texture = depth, dt.clear_depth = 1, dt.clear_stencil = 0;
+    dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+    dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    dt.cycle = true;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, &dt);
+    int mask = (1 << vrl::WORLD) | (1 << vrl::SKY) | (1 << vrl::BACKDROP) | (1 << vrl::SHADE) | (1 << vrl::OVERLAY) |
+               (1 << vrl::HUD);
+    if (vrl::dbg_mask >= 0) mask = vrl::dbg_mask;
+    vrl::draw_list(pass, cmd, f, mask, nullptr, nullptr, w, h, nullptr, 0, &th);
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
+// a flat colour over a whole target, premultiplied (a = 1: black over everything)
+void vr_live_tint(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, uint32_t w, uint32_t h, float a) {
+    if (!vrl::tint_pipe || a <= 0) return;
+    SDL_GPUColorTargetInfo ct{};
+    ct.texture = color, ct.load_op = SDL_GPU_LOADOP_LOAD, ct.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &ct, 1, nullptr);
+    SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
+    SDL_SetGPUViewport(pass, &vp);
+    SDL_BindGPUGraphicsPipeline(pass, vrl::tint_pipe);
+    struct {
+        float mvp[16];
+        float uv[4];
+    } vu = {{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {0, 0, 1, 1}};
+    float fu[8] = {0, 1, 1, 0, 0, 0, 0, std::min(a, 1.0f)};
+    SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
+    SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
+    SDL_GPUTextureSamplerBinding b{dummy_tex, linear_clamp};
+    SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+    SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
+}
 
 // the sky fill: the average of the top screen's top row (what the game shows above its view),
 // eased in at `weight` (1 snaps)
