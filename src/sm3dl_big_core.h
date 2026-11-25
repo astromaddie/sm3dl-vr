@@ -33,7 +33,9 @@ struct Cores {
 inline const Cores &cores() {
     static const Cores c = [] {
         Cores c{};
-        CPU_ZERO(&c.all), CPU_ZERO(&c.big), CPU_ZERO(&c.rest);
+        CPU_ZERO(&c.all);
+        CPU_ZERO(&c.big);
+        CPU_ZERO(&c.rest);
         if (sched_getaffinity(0, sizeof c.all, &c.all) != 0 || CPU_COUNT(&c.all) < 3) return c;
         int best = -1, best_capacity = 0, second = 0;
         for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
