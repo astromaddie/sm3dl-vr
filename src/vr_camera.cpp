@@ -83,7 +83,6 @@ void f_00250f7c_orig(Ctx *ctx); // ask for it to be connected again
 void f_0032fcec_orig(Ctx *ctx); // draw a class's instances (r0 its draw object)
 void f_00190f58_orig(Ctx *ctx); // draw one shape (r0) of one model (r1)
 void f_00335704_orig(Ctx *ctx); // a single-instance draw object's draw (r0)
-void f_0026df08_orig(Ctx *ctx); // once a logic tick while a course runs (the theatre's game state)
 }
 
 namespace pica::gpu { // the frozen-actor cache, src/vr_replay_gpu.inc
@@ -535,13 +534,12 @@ void script_tick() {
 
 } // namespace
 
-// Whether a 3D scene is play (the table) or not (the theatre). 0x26df08 runs once every logic tick
-// while a course runs (called from 0x3368c8, with 0x19d154), and never on the title, the world map
-// or the menus: call probes of the title, the map and four points of 1-1 (2026-11-25, run r1). So
-// play is "it ran in one of the last few logic ticks", set at the top of each dispatch.
+// Whether a 3D scene is play (the table) or not (the theatre): whether the course's timer object
+// is there, *0x3e23c4 then +0x14, +0x1c, +0x90, +0x1b0, +0x24 (the chain log_tick reads the course
+// timer through). It's null on the title, the world map and the menus, and there on every logic
+// tick from entering 1-1 on, running, jumping and in the pause included (2026-11-25, runs r1, r3).
+// Set at the top of each dispatch.
 std::atomic<int> play_state{0};
-uint32_t course_tick = 0;
-bool course_seen = false;
 int vr_play_state() { return play_state.load(std::memory_order_relaxed); }
 
 bool hid_scripted() { return script.running; }
@@ -657,7 +655,9 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
             if (frozen.on) frozen_tick();
         }
         {
-            const bool play = course_seen && rd(TICKS) - course_tick <= 3;
+            uint32_t timer = rd(0x003e23c4);
+            for (uint32_t off : {0x14u, 0x1cu, 0x90u, 0x1b0u, 0x24u}) timer = timer ? rd(timer + off) : 0;
+            const bool play = timer != 0;
             if (play != (play_state.load(std::memory_order_relaxed) == 1))
                 LOG("vr: game state %s at tick %u", play ? "course (play)" : "not a course", rd(TICKS));
             play_state.store(play ? 1 : 0, std::memory_order_relaxed);
@@ -692,11 +692,6 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         frozen.walks++;
         pica::gpu::vr_cache_walk(view, ok ? pau : nullptr);
     }
-}
-
-extern "C" void f_0026df08(Ctx *RECOMP_RESTRICT ctx) {
-    sm3dl_vr::course_tick = sm3dl_vr::rd(sm3dl_vr::TICKS), sm3dl_vr::course_seen = true;
-    f_0026df08_orig(ctx);
 }
 
 extern "C" void f_0024b12c(Ctx *RECOMP_RESTRICT ctx) {

@@ -85,11 +85,10 @@ if(SM3DL_VR)
     # (0x330134 is 0x33013c with the judge's far distance; the recompiler inlined it).
     # The frozen-draw rule takes the draw disconnect and reconnect requests (0x250f94, 0x250f7c),
     # and the frozen-actor cache the class draw (0x32fcec), the shape draw inside it (0x190f58) and
-    # the single-instance draw (0x335704). The theatre's game state takes 0x26df08 (runs once a
-    # logic tick in a course, never on the title or the world map).
+    # the single-instance draw (0x335704).
     foreach(wrap "recomp_003a.c:f_003a19bc" "recomp_0024.c:f_0024b12c" "recomp_0033.c:f_00330134,f_0033013c,f_00335704"
             "recomp_0025.c:f_00250f94,f_00250f7c" "recomp_0032.c:f_0032fcec"
-            "recomp_0019.c:f_00190f58" "recomp_0026.c:f_0026df08")
+            "recomp_0019.c:f_00190f58")
         string(REPLACE ":" ";" wrap "${wrap}")
         list(GET wrap 0 file)
         list(GET wrap 1 function)
