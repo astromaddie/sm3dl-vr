@@ -8,8 +8,12 @@ Vulkan instance and device. The patch adds, in SDL_gpu_vulkan.c only:
   - the instance, physical device, device and queue family SDL ended up with;
   - SDL's queue submit lock, for the OpenXR calls that may use the same queue;
   - a texture made around an existing VkImage (an OpenXR swapchain image), which SDL never
-    allocates or destroys.
-With no hooks set and none of the new functions called, SDL behaves exactly as before.
+    allocates or destroys;
+  - no memory defragmenting: SDL moves textures to new memory inside one thread's submit while
+    other threads still record into the old ones, which lost the game's texture uploads
+    (SM3DL_SDL_DEFRAG=1 turns it back on).
+With no hooks set and none of the new functions called, SDL behaves as before apart from the
+defragmenting. The flat build uses this copy too.
 
     python3 tools/sdl_xr.py <SDL source dir> <patched copy>
 """
@@ -32,6 +36,21 @@ static SM3DL_VulkanXRHooks sm3dl_xr_hooks;
 static bool sm3dl_xr_hooked = false;   // set by SM3DL_SetVulkanXRHooks
 static bool sm3dl_xr_creating = false; // inside VULKAN_CreateDevice (not the driver probe)
 static VkImage sm3dl_xr_wrap_image = VK_NULL_HANDLE;
+
+// SDL defragments memory inside whichever thread's submit comes next (here the LCD present at
+// VBlank): it copies each resource in an allocation to a new one and points the texture at the
+// copy. A command buffer another thread is still recording (the game's uploads into a texture it
+// just made) then writes the old image, which is thrown away, and the texture keeps a copy of
+// memory nobody wrote yet. So it's off; SM3DL_SDL_DEFRAG=1 turns it back on for checks.
+static bool sm3dl_defrag_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = SDL_getenv("SM3DL_SDL_DEFRAG");
+        on = v && SDL_atoi(v) != 0;
+    }
+    return on != 0;
+}
 '''
 
 EDITS = [
@@ -93,6 +112,16 @@ EDITS = [
     # never destroy an image SDL didn't make
     ('    if (texture->image) {\n        renderer->vkDestroyImage(\n',
      '    if (texture->image && texture->usedRegion) {\n        renderer->vkDestroyImage(\n'),
+    # no defragmenting (SM3DL_SDL_DEFRAG=1 brings it back, with a line per pass, for checks)
+    ('            // Mark currently fragmented allocations for defrag\n'
+     '            VULKAN_INTERNAL_MarkAllocationsForDefrag(renderer);\n',
+     '            // Mark currently fragmented allocations for defrag\n'
+     '            if (sm3dl_defrag_on()) {\n'
+     '                VULKAN_INTERNAL_MarkAllocationsForDefrag(renderer);\n'
+     '            }\n'),
+    ('    renderer->defragInProgress = 1;\n    commandBuffer->isDefrag = 1;\n',
+     '    renderer->defragInProgress = 1;\n    commandBuffer->isDefrag = 1;\n'
+     '    SDL_Log("sm3dl: SDL moves an allocation (%u more to move)", renderer->allocationsToDefragCount - 1);\n'),
 ]
 
 EPILOGUE = r'''

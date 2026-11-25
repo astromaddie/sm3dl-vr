@@ -51,14 +51,11 @@ else()
     set(SDL_SHARED OFF)
     set(SDL_STATIC ON)
     set(SDL_TEST_LIBRARY OFF)
-    set(SM3DL_SDL_SOURCE "${UPSTREAM}/SDL3-3.4.0-linux")
-    if(SM3DL_VR)
-        # OpenXR needs SDL's Vulkan instance and device made by the runtime: a patched copy of SDL
-        # (tools/sdl_xr.py). The flat build uses SDL as it comes.
-        set(SM3DL_SDL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/sdl-xr-src")
-        execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/sdl_xr.py"
-                                "${UPSTREAM}/SDL3-3.4.0-linux" "${SM3DL_SDL_SOURCE}" COMMAND_ERROR_IS_FATAL ANY)
-    endif()
+    # A patched copy of SDL (tools/sdl_xr.py): OpenXR needs SDL's Vulkan instance and device made
+    # by the runtime (the VR build), and SDL's memory defragmenting lost texture uploads (both).
+    set(SM3DL_SDL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/sdl-xr-src")
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/sdl_xr.py"
+                            "${UPSTREAM}/SDL3-3.4.0-linux" "${SM3DL_SDL_SOURCE}" COMMAND_ERROR_IS_FATAL ANY)
     add_subdirectory("${SM3DL_SDL_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/sdl" EXCLUDE_FROM_ALL)
     set(DXC "${UPSTREAM}/dxc-linux-1.8.2505.1/bin/dxc")
 endif()
