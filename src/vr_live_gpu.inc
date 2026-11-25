@@ -626,6 +626,11 @@ SDL_GPUGraphicsPipeline *eye_pipeline(const PipelineKey &k, uint32_t cull) {
 
 std::shared_ptr<Frame> eye_frame;     // the frame this eye frame draws
 std::vector<SDL_GPUGraphicsPipeline *> eye_pipes, hud_pipes;
+// the blended world draws that don't write depth (the grass rims along every ledge, the tree's
+// foliage), again with no colour and a depth write, for the fade: where one hangs over the sky,
+// the depth under it is the sky's, so the fade would leave it unfaded (a bright line along a faded
+// ledge). Null for every other draw.
+std::vector<SDL_GPUGraphicsPipeline *> rim_pipes;
 // the play area's fade (vr_fade.hlsl): needs the eyes' depth sampled, and a quarter-size picture
 // of each eye's sky to fade into
 SDL_GPUShader *vs_fade = nullptr, *fs_fade = nullptr;
@@ -647,7 +652,7 @@ const double hud_rot_m[4][16] = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
                                  {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
                                  {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
 struct EyeStats {
-    uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0, culled = 0, faded = 0;
+    uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0, culled = 0, faded = 0, rims = 0;
 } stats;
 
 void init_headset() {
@@ -727,7 +732,19 @@ void init_headset() {
 }
 
 // set: 0 the eye's own pipelines, 1 the HUD atlas pass (the 2D and overlay draws in the game's own
-// clip space). area: the play area's planes and its cull.
+// clip space), 2 the rims' depth (rim_pipes). area: the play area's planes and its cull.
+// wholly inside the full draw, with a margin: the fade can't reach any of it
+bool inside(const LiveDraw &d, const VrArea &a) {
+    if (d.bound[3] < 0) return false;
+    const double *t = a.table;
+    double c[3];
+    for (int k = 0; k < 3; k++) c[k] = t[k * 4] * d.bound[0] + t[k * 4 + 1] * d.bound[1] + t[k * 4 + 2] * d.bound[2] + t[k * 4 + 3];
+    const double s = std::sqrt(t[0] * t[0] + t[4] * t[4] + t[8] * t[8]);
+    const double r = d.bound[3] * s, m = 0.05;
+    if (std::hypot(c[0] - a.centre[0], c[2] - a.centre[2]) + r > a.radius - m) return false;
+    const double y = c[1] - a.centre[1];
+    return y - r > -a.below + m && y + r < a.above - m;
+}
 bool outside(const LiveDraw &d, const VrArea &a) {
     if (d.bound[3] < 0) return false;
     const double *t = a.table;
@@ -741,7 +758,7 @@ bool outside(const LiveDraw &d, const VrArea &a) {
 }
 void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &f, int kind_mask, const double *world,
                const double *sky, uint32_t w, uint32_t h, const VrArea *area = nullptr, int set = 0) {
-    const bool hud = set == 1;
+    const bool hud = set == 1, rims = set == 2;
     SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
     SDL_Rect sc{0, 0, int(w), int(h)};
     SDL_SetGPUViewport(pass, &vp);
@@ -754,11 +771,12 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         if (dbg_draw >= 0 && int(i) != dbg_draw) continue;
         if (dbg_translucent && !(d.key.blend && !d.key.depth_write)) continue;
         if ((dbg_draw == -2 && !d.vbuf) || (dbg_draw == -3 && d.vbuf)) continue; // only cached, only live
+        if (rims && (!rim_pipes[i] || (area && inside(d, *area)))) continue;
         if (area && d.kind == WORLD && outside(d, *area)) {
-            stats.culled++;
+            if (!rims) stats.culled++;
             continue;
         }
-        SDL_GPUGraphicsPipeline *p = set == 1 ? hud_pipes[i] : eye_pipes[i];
+        SDL_GPUGraphicsPipeline *p = set == 1 ? hud_pipes[i] : rims ? rim_pipes[i] : eye_pipes[i];
         if (!p) {
             stats.waiting++;
             continue;
@@ -811,7 +829,8 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
         SDL_PushGPUFragmentUniformData(cmd, 0, &d.fu, sizeof d.fu);
         SDL_DrawGPUPrimitives(pass, d.count, 1, d.vbuf ? d.first : d.first, 0);
-        stats.drawn++;
+        if (rims) stats.rims++;
+        else stats.drawn++;
     }
 }
 
@@ -927,9 +946,17 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     const bool hud_on = vrl::hud_on.load(std::memory_order_relaxed);
     vrl::eye_pipes.assign(f.draws.size(), nullptr);
     vrl::hud_pipes.assign(f.draws.size(), nullptr);
+    vrl::rim_pipes.assign(f.draws.size(), nullptr);
     for (size_t i = 0; i < f.draws.size(); i++) {
         const vrl::LiveDraw &d = f.draws[i];
         if (d.kind != vrl::HUD) vrl::eye_pipes[i] = vrl::eye_pipeline(d.key, d.cull); // overlay: the dumps' picture
+        if (vrl::fade_pipe && d.kind == vrl::WORLD && d.key.blend && !d.key.depth_write && d.key.has_depth &&
+            d.key.depth_test && !d.key.stencil) {
+            // the same draw with its own depth test, writing depth and no colour
+            PipelineKey k = d.key;
+            k.color_mask = 0, k.depth_write = 1;
+            vrl::rim_pipes[i] = vrl::eye_pipeline(k, d.cull);
+        }
         if (hud_on && (d.kind == vrl::HUD || d.kind == vrl::OVERLAY)) {
             // into the transparent atlas: alpha accumulates as source-over (src factor one), so
             // the atlas comes out premultiplied, as course_hud_gpu.inc's own strip does
@@ -1148,6 +1175,9 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
             SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
         }
     }
+    // the rims' depth for the fade, last, so nothing in the eye tests against it. Their clear parts
+    // write depth too: over the sky that fades sky into sky, and inside the full draw it's skipped
+    if (fade) vrl::draw_list(pass, cmd, *vrl::eye_frame, 1 << vrl::WORLD, world, sky, w, h, area, 2);
     SDL_EndGPURenderPass(pass);
     if (!fade) return;
     // the play area's fade: the sky picture blended over the level by how far out each pixel is,
@@ -1255,9 +1285,10 @@ SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h) {
 std::string vr_live_stats() {
     char s[256];
     std::snprintf(s, sizeof s,
-                  "eye_draws=%llu culled=%llu faded=%llu waiting=%llu new_frames=%llu upload=%.1fMB pipelines=%llu (%.0f ms each)",
+                  "eye_draws=%llu culled=%llu faded=%llu rims=%llu waiting=%llu new_frames=%llu upload=%.1fMB pipelines=%llu (%.0f ms each)",
                   (unsigned long long)vrl::stats.drawn, (unsigned long long)vrl::stats.culled,
-                  (unsigned long long)vrl::stats.faded, (unsigned long long)vrl::stats.waiting,
+                  (unsigned long long)vrl::stats.faded, (unsigned long long)vrl::stats.rims,
+                  (unsigned long long)vrl::stats.waiting,
                   (unsigned long long)vrl::stats.new_frames, vrl::stats.upload_bytes / 1e6,
                   (unsigned long long)vrl::pl_built.load(), vrl::pl_built ? vrl::pl_build_ms / double(vrl::pl_built) : 0.0);
     vrl::stats = {};
