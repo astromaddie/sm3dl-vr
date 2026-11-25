@@ -417,6 +417,11 @@ struct Host {
     double force_hz = 0, phantom_next = 0;
     std::string force_hz_file;
     bool hz_on = true;
+    // SM3DL_VR_FORCE_RUNTIME_FILE (diagnostic): while it exists each paced pass first waits for the
+    // one before it on the GPU while holding SDL's submit lock, as the runtime looks to do at 90 Hz
+    std::string runtime_file;
+    bool runtime_on = false;
+    SDL_GPUFence *phantom_fence = nullptr;
     SDL_GPUTexture *phantom[2] = {};
     std::string force_file;
     std::mutex pad_lock;
@@ -465,6 +470,13 @@ struct Host {
     uint64_t perf_display = 0, perf_fresh = 0, perf_missed = 0, perf_published0 = 0, perf_top0 = 0;
     double sum_wait = 0, sum_record = 0, sum_submit = 0, sum_frame_cpu = 0, max_record = 0;
     double q_wait = 0, q_hold[4] = {}, q_max = 0, sum_swait = 0;
+    // the eyes' last submit: its GPU work is waited for before the runtime's next call that takes
+    // SDL's submit lock, so the runtime doesn't wait for it while the game can't submit.
+    // SM3DL_VR_EYE_FENCE=0 turns that off; SM3DL_VR_EYE_FENCE_FILE (diagnostic): on while it exists.
+    SDL_GPUFence *eye_fence = nullptr;
+    bool fence_on = true;
+    std::string fence_file;
+    double sum_gwait = 0;
     int64_t last_display_time = 0;
     double last_cpu = 0;
 } xr;
@@ -1413,7 +1425,9 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     const double t1 = now_s();
     // everything that writes the images is on the queue before they go back
     SDL_GPUFence *fence = dump ? SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) : nullptr;
-    if (!dump) SDL_SubmitGPUCommandBuffer(cmd);
+    if (!dump && phantom && xr.runtime_on && !xr.phantom_fence) xr.phantom_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    else if (!dump && xr.fence_on && !phantom && !xr.eye_fence) xr.eye_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    else if (!dump) SDL_SubmitGPUCommandBuffer(cmd);
     pica::gpu::vr_live_end();
     pica::gpu::vr_live_lock(false);
     for (int e = 0; e < 2 && !phantom; e++) {
@@ -1487,10 +1501,10 @@ void perf_line(double t, const XrFrameState &fs) {
                   cfg.eye_rate, int(xr.state), fs.shouldRender ? "" : (xr.force ? " standby forced" : " standby"),
                   int(xr.course));
     const double nd = double(std::max<uint64_t>(1, xr.perf_display)) / 1e3;
-    LOG("%s q_wait=%.2f q_hold=%.2f/%.2f/%.2f/%.2f (max %.2f) swait=%.2f %s", line, xr.q_wait / nd, xr.q_hold[Q_BEGIN] / nd,
-        xr.q_hold[Q_END] / nd, xr.q_hold[Q_ACQUIRE] / nd, xr.q_hold[Q_RELEASE] / nd, xr.q_max * 1e3, xr.sum_swait / nd,
-        pica::gpu::vr_live_stats().c_str());
-    xr.q_wait = xr.q_max = xr.sum_swait = 0;
+    LOG("%s q_wait=%.2f q_hold=%.2f/%.2f/%.2f/%.2f (max %.2f) swait=%.2f gwait=%.2f %s", line, xr.q_wait / nd,
+        xr.q_hold[Q_BEGIN] / nd, xr.q_hold[Q_END] / nd, xr.q_hold[Q_ACQUIRE] / nd, xr.q_hold[Q_RELEASE] / nd, xr.q_max * 1e3,
+        xr.sum_swait / nd, xr.sum_gwait / nd, pica::gpu::vr_live_stats().c_str());
+    xr.q_wait = xr.q_max = xr.sum_swait = xr.sum_gwait = 0;
     for (double &q : xr.q_hold) q = 0;
     xr.perf_since = t;
     xr.perf_display = xr.perf_fresh = xr.perf_missed = 0;
@@ -1533,6 +1547,13 @@ void loop() {
             continue;
         }
         const double t_waited = now_s();
+        if (xr.eye_fence) {
+            const double g0 = now_s();
+            SDL_WaitForGPUFences(xr.dev, true, &xr.eye_fence, 1);
+            SDL_ReleaseGPUFence(xr.dev, xr.eye_fence);
+            xr.eye_fence = nullptr;
+            xr.sum_gwait += now_s() - g0;
+        }
         bool begun = false;
         with_queue(Q_BEGIN, [&] { begun = ok(xrBeginFrame(xr.session, nullptr), "xrBeginFrame"); });
         if (!begun) continue;
@@ -1554,15 +1575,27 @@ void loop() {
             cfg_dirty_at = 0;
             save_settings();
         }
-        if (xr.force && (xr.perf_display % 30) == 0) {
+        static double files_checked = 0;
+        if (xr.force && t - files_checked > 0.3) {
+            files_checked = t;
             std::error_code ec;
             const bool was = xr.forcing;
             xr.forcing = xr.force_file.empty() || std::filesystem::exists(xr.force_file, ec);
             if (was != xr.forcing) LOG("[vr] forced render %s", xr.forcing ? "on" : "off");
+            if (!xr.fence_file.empty()) {
+                const bool on = std::filesystem::exists(xr.fence_file, ec);
+                if (on != xr.fence_on) LOG("[vr] eye fence wait %s", on ? "on" : "off");
+                xr.fence_on = on;
+            }
             if (xr.force_hz > 0 && !xr.force_hz_file.empty()) {
                 const bool hz = std::filesystem::exists(xr.force_hz_file, ec);
                 if (hz != xr.hz_on) LOG("[vr] forced eyes at %.0f Hz %s", xr.force_hz, hz ? "on" : "off");
                 xr.hz_on = hz;
+            }
+            if (!xr.runtime_file.empty()) {
+                const bool on = std::filesystem::exists(xr.runtime_file, ec);
+                if (on != xr.runtime_on) LOG("[vr] paced passes wait like the runtime %s", on ? "on" : "off");
+                xr.runtime_on = on;
             }
         }
         const bool synthetic = !fs.shouldRender && xr.forcing;
@@ -1640,6 +1673,16 @@ void loop() {
                     std::this_thread::sleep_for(std::chrono::duration<double>(-late));
                     xr.sum_wait += now_s() - s0;
                 }
+                if (xr.phantom_fence) {
+                    if (xr.fence_on) {
+                        const double g0 = now_s();
+                        SDL_WaitForGPUFences(xr.dev, true, &xr.phantom_fence, 1);
+                        xr.sum_gwait += now_s() - g0;
+                    }
+                    with_queue(Q_BEGIN, [&] { SDL_WaitForGPUFences(xr.dev, true, &xr.phantom_fence, 1); });
+                    SDL_ReleaseGPUFence(xr.dev, xr.phantom_fence);
+                    xr.phantom_fence = nullptr;
+                }
                 if (render_eyes(fs, fs.predictedDisplayTime, true, nullptr, true)) xr.perf_fresh++;
                 xr.perf_display++;
             }
@@ -1681,6 +1724,9 @@ void xr_start(SDL_GPUDevice *device) {
     xr.force = std::atoi(env_or("SM3DL_VR_FORCE_RENDER", "0")) != 0;
     xr.force_hz = std::atof(env_or("SM3DL_VR_FORCE_HZ", "0"));
     xr.force_hz_file = env_or("SM3DL_VR_FORCE_HZ_FILE", "");
+    xr.fence_on = std::atoi(env_or("SM3DL_VR_EYE_FENCE", "1")) != 0;
+    xr.fence_file = env_or("SM3DL_VR_EYE_FENCE_FILE", "");
+    xr.runtime_file = env_or("SM3DL_VR_FORCE_RUNTIME_FILE", "");
     xr.dump_dir = env_or("SM3DL_VR_DUMP_DIR", "");
     xr.force_file = env_or("SM3DL_VR_FORCE_FILE", "");
     xr.dump_file = env_or("SM3DL_VR_DUMP_FILE", "");
