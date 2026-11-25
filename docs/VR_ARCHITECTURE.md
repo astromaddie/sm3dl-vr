@@ -598,6 +598,7 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | eye_size | 1728 | eye pixels, square (next launch) |
 | eye_rate | 0 | 0 draws every frame; 60 draws every other frame at 120 Hz |
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
+| motion_interp | 1 | 1 blends scene motion between game frames at the eyes' rate (Mario, enemies, the table's anchor), a game frame behind; 0 shows each game frame as it comes. Added 2026-11-25 |
 | snap_angle | 30 | degrees per table snap turn |
 | move_relative | 1 | 1: the left stick moves Mario relative to where you stand (from your head toward the play area's centre, or your facing when you lean over the middle); 0: relative to the game camera, as on the 3DS. Added 2026-11-25 |
 | hud_mode | floating | floating: the course HUD in front of the play area; monitor: the whole top screen on a small monitor on its far side; off |

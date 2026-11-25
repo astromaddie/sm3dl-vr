@@ -453,10 +453,19 @@ void teleport_tick() {
     uint32_t app = rd(0x003e23c4);
     uint32_t actor = app ? rd(app + 0x5c) : 0, pose = actor ? rd(actor + 0x14) : 0;
     if (!pose) return;
-    const float y = rdf(pose + 8);
-    wrf(pose + 8, y + 1500);
-    LOG("vr: teleport tick %u: Mario at %.1f %.1f %.1f moved up 1500", rd(TICKS) + 1, double(rdf(pose + 4)), double(y),
-        double(rdf(pose + 12)));
+    // the pose is a copy made each tick: every copy of his position in the actor and the pose moves
+    const float x = rdf(pose + 4), y = rdf(pose + 8), z = rdf(pose + 12);
+    std::string offs;
+    for (uint32_t base : {actor, pose})
+        for (uint32_t o = 0; o + 12 <= 0x600; o += 4)
+            if (std::fabs(rdf(base + o) - x) < 1 && std::fabs(rdf(base + o + 4) - y) < 1 && std::fabs(rdf(base + o + 8) - z) < 1) {
+                wrf(base + o + 4, rdf(base + o + 4) + 1500);
+                char b[32];
+                std::snprintf(b, sizeof b, " %s+%x", base == actor ? "actor" : "pose", o);
+                offs += b;
+            }
+    LOG("vr: teleport tick %u: Mario at %.1f %.1f %.1f moved up 1500 at%s", rd(TICKS) + 1, double(x), double(y), double(z),
+        offs.c_str());
 }
 
 void clip_tick() {

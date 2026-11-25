@@ -156,6 +156,9 @@ uint64_t serial = 0;
 // shared with the headset thread
 std::mutex frame_lock;
 std::shared_ptr<Frame> latest;
+// every frame published since the headset last looked (the newest few): the motion blend needs
+// each pair of neighbours, also when the eyes run slower than the game (standby)
+std::deque<std::shared_ptr<Frame>> fresh;
 std::atomic<uint64_t> published{0}, top_frames{0};
 uint32_t lcd_top = 0, lcd_bottom = 0; // LCD addresses (display_transfer)
 
@@ -535,6 +538,8 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
     std::shared_ptr<vrl::Frame> shared(f.release());
     {
         std::lock_guard lk(vrl::frame_lock);
+        vrl::fresh.push_back(shared);
+        while (vrl::fresh.size() > 3) vrl::fresh.pop_front();
         vrl::latest = std::move(shared);
     }
     vrl::published++;
@@ -1082,9 +1087,11 @@ SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth) {
 // once per eye frame, on the headset thread: take the newest frame, upload what's new
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     VrLiveInfo info;
+    std::deque<std::shared_ptr<vrl::Frame>> incoming;
     {
         std::lock_guard lk(vrl::frame_lock);
         vrl::eye_frame = vrl::latest;
+        incoming.swap(vrl::fresh);
     }
     info.published = vrl::published.load();
     info.top_frames = vrl::top_frames.load();
@@ -1094,8 +1101,11 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
         return info;
     }
     vrl::Frame &nf = *vrl::eye_frame;
-    if (!nf.uploaded) {
-        vrl::Frame &f = nf;
+    if (incoming.empty() || incoming.back() != vrl::eye_frame) incoming.push_back(vrl::eye_frame);
+    // each new frame in order: its bounds, its world-space vertices, its upload, its match
+    for (const std::shared_ptr<vrl::Frame> &sp : incoming) {
+        vrl::Frame &f = *sp;
+        if (f.uploaded) continue;
         f.uploaded = true;
         f.wpos.assign(f.verts.size() * 3, 0.0f);
         vrl::stats.new_frames++;
@@ -1173,7 +1183,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
         if (a == &f) a = nullptr;
         vrl::motion_place(f, a);
         if (a && a->pub + 1 == f.pub && a->uploaded) vrl::motion_match(f, *a);
-        if (vrl::hist.empty() || vrl::hist.back() != vrl::eye_frame) vrl::hist.push_back(vrl::eye_frame);
+        if (vrl::hist.empty() || vrl::hist.back() != sp) vrl::hist.push_back(sp);
         while (vrl::hist.size() > 3) vrl::hist.pop_front();
     }
     // which two frames this eye frame shows, and where between them: the display time a game
