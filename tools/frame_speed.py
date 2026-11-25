@@ -347,6 +347,9 @@ def pica_big_core(source):
     source = once(source, 'void run_command_list(uint32_t addr, uint32_t size) {\n',
                   'void run_command_list(uint32_t addr, uint32_t size) {\n'
                   '    const sm3dl_big_core::ListScope big_core;\n')
+    # the lanes are counted inside the first list, where this thread has the big core alone
+    source = once(source, '        if (sched_getaffinity(0, sizeof allowed, &allowed) == 0)\n            hw = CPU_COUNT(&allowed);\n',
+                  '        if (sm3dl_big_core::allowed(allowed))\n            hw = CPU_COUNT(&allowed);\n')
     source = once(source, '        uint64_t seen = 0;\n        for (;;) {\n',
                   '        uint64_t seen = 0;\n        int placed = -1;\n        for (;;) {\n')
     return once(source, '            if (!state[lane].compare_exchange_strong(expected, RUNNING, std::memory_order_acq_rel)) continue;\n'
@@ -354,6 +357,13 @@ def pica_big_core(source):
                 '            if (!state[lane].compare_exchange_strong(expected, RUNNING, std::memory_order_acq_rel)) continue;\n'
                 '            sm3dl_big_core::place_lane(placed);\n'
                 '            take(*job, job_count);\n')
+
+
+def gpu_big_core(source):
+    """The variant builder starts inside a command list, so it gets its cores back first."""
+    source = once(source, '// GPU renderer (SDL_GPU). See gpu.h.\n',
+                  '// GPU renderer (SDL_GPU). See gpu.h.\n#include "sm3dl_big_core.h"\n')
+    return once(source, 'void pica_spec_worker() {\n', 'void pica_spec_worker() {\n    sm3dl_big_core::background_thread();\n')
 
 
 def kernel_thread_names(source):

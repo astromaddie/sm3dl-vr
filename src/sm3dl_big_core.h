@@ -4,7 +4,8 @@
 // (cpu7, 1024). Logic waits on the command lists, so they're the serial path, and the scheduler
 // left them on whichever core they started on while the vertex lanes spun on the X4 as often as
 // not. While a guest thread runs a command list it's held on the biggest core, and the lanes stay
-// off it. Outside a list every thread has the cores it had before.
+// off it. Outside a list every thread has the cores it had before. Threads started inside a list
+// inherit the big core alone, so the lanes and the shader variant builder set their own cores.
 //
 // SM3DL_BIG_CORE=0 turns it off. SM3DL_BIG_CORE_FILE (diagnostic runs): on only while that file
 // exists, looked at twice a second, so one run can measure both. Included by pica.cpp
@@ -96,6 +97,23 @@ struct ListScope {
     ListScope &operator=(const ListScope &) = delete;
 };
 
+// The cores the process has. A thread that's in a command list is held on one core, so its own
+// mask isn't the answer (the vertex lanes are counted from inside the first list).
+inline bool allowed(cpu_set_t &out) {
+    if (CPU_COUNT(&cores().all) > 0) {
+        out = cores().all;
+        return true;
+    }
+    return sched_getaffinity(0, sizeof out, &out) == 0;
+}
+
+// A thread started from inside a command list inherits the big core alone. Background threads
+// (the shader variant builder) call this first to get their cores back, off the big core.
+inline void background_thread() {
+    const Cores &c = cores();
+    if (c.big_cpu >= 0) sched_setaffinity(0, sizeof c.all, on() ? &c.rest : &c.all);
+}
+
 // a vertex lane before it takes work: off the big core while lists go there (state: -1 unset)
 inline void place_lane(int &state) {
     const Cores &c = cores();
@@ -108,5 +126,6 @@ inline void place_lane(int &state) {
 #else
 struct ListScope {};
 inline void place_lane(int &) {}
+inline void background_thread() {}
 #endif
 } // namespace sm3dl_big_core

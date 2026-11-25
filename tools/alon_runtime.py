@@ -5,7 +5,7 @@ from pathlib import Path
 
 from coherent_pica_fast import coherent_pica_fast
 from coherent_timer import coherent_timer
-from frame_speed import (gpu_fence, gpu_lut_cache, gpu_luts, gpu_opaque_variant, gpu_spec_variants, gpu_stats,
+from frame_speed import (gpu_big_core, gpu_fence, gpu_lut_cache, gpu_luts, gpu_opaque_variant, gpu_spec_variants, gpu_stats,
                          gpu_vertex_buffer,
                          internal_lut_dirty, kernel_thread_names, pica_big_core, pica_chunked_workers,
                          pica_lane_names, pica_lut_dirty, pica_mid_draws, pica_stats,
@@ -170,8 +170,8 @@ def main():
          lambda source: pica_big_core(pica_lane_names(pica_lut_dirty(pica_mid_draws(pica_chunked_workers(pica_workers(pica_stats(source))))))))
     edit(src / 'video/internal.h', internal_lut_dirty)
     pica_frag = src / 'video/gpu/shaders/pica.frag'
-    edit(src / 'video/gpu/gpu.cpp', lambda source: gpu_spec_variants(gpu_opaque_variant(
-        gpu_vertex_buffer(gpu_lut_cache(gpu_fence(gpu_luts(gpu_stats(source))))), pica_frag), pica_frag))
+    edit(src / 'video/gpu/gpu.cpp', lambda source: gpu_big_core(gpu_spec_variants(gpu_opaque_variant(
+        gpu_vertex_buffer(gpu_lut_cache(gpu_fence(gpu_luts(gpu_stats(source))))), pica_frag), pica_frag)))
     if args.vr:
         from vr_runtime import apply
         apply(src, edit)
