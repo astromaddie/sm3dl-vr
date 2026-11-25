@@ -1422,11 +1422,12 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         }
         LOG("[vr-dump] %s: course %d, frame %llu, %d world (%d cached), %d sky, %d hud draws, anchor %.0f %.0f %.0f "
             "(target height %.0f) "
-            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay and %d backdrop draws left out",
+            "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay and %d backdrop draws left out; "
+            "motion blend %.2f",
             dump, int(xr.course), (unsigned long long)info.serial, info.world, info.cached, info.sky, info.hud,
             xr.anchor[0], xr.anchor[1], xr.anchor[2], double(info.pau[4]), xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
             double(xr.diag_pos[0]),
-            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
+            double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop, double(info.motion));
         LOG("[vr-dump] %s: hud strip %d, coins crop %.0f %.0f %.0fx%.0f, timer crop %.0f %.0f %.0fx%.0f", dump,
             int(info.hud_strip), double(info.hud_left[0]), double(info.hud_left[1]), double(info.hud_left[2]),
             double(info.hud_left[3]), double(info.hud_right[0]), double(info.hud_right[1]), double(info.hud_right[2]),

@@ -435,39 +435,6 @@ void log_tick() {
     state.rng_logic = state.rng_other = state.n_logic = state.n_other = 0;
 }
 
-// SM3DL_VR_TELEPORT_FILE=<path> (measuring only): when the file appears, Mario is moved 1500 units
-// straight up at the next logic tick and the file is removed, so he falls back from there. The eyes'
-// motion blend must snap at the move and follow the fall.
-void teleport_tick() {
-    static const char *file = std::getenv("SM3DL_VR_TELEPORT_FILE");
-    if (!file) return;
-    static int after = 0;
-    if (after > 0 && after-- % 5 == 0) {
-        uint32_t app = rd(0x003e23c4), actor = app ? rd(app + 0x5c) : 0, pose = actor ? rd(actor + 0x14) : 0;
-        if (pose) LOG("vr: teleport: Mario's height %.1f", double(rdf(pose + 8)));
-    }
-    std::error_code ec;
-    if (!std::filesystem::exists(file, ec)) return;
-    after = 30;
-    std::filesystem::remove(file, ec);
-    uint32_t app = rd(0x003e23c4);
-    uint32_t actor = app ? rd(app + 0x5c) : 0, pose = actor ? rd(actor + 0x14) : 0;
-    if (!pose) return;
-    // the pose is a copy made each tick: every copy of his position in the actor and the pose moves
-    const float x = rdf(pose + 4), y = rdf(pose + 8), z = rdf(pose + 12);
-    std::string offs;
-    for (uint32_t base : {actor, pose})
-        for (uint32_t o = 0; o + 12 <= 0x600; o += 4)
-            if (std::fabs(rdf(base + o) - x) < 1 && std::fabs(rdf(base + o + 4) - y) < 1 && std::fabs(rdf(base + o + 8) - z) < 1) {
-                wrf(base + o + 4, rdf(base + o + 4) + 1500);
-                char b[32];
-                std::snprintf(b, sizeof b, " %s+%x", base == actor ? "actor" : "pose", o);
-                offs += b;
-            }
-    LOG("vr: teleport tick %u: Mario at %.1f %.1f %.1f moved up 1500 at%s", rd(TICKS) + 1, double(x), double(y), double(z),
-        offs.c_str());
-}
-
 void clip_tick() {
     if (!clip.mode) return;
     uint32_t tick = rd(TICKS) + 1;
@@ -684,7 +651,6 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
             script_tick();
             trigger_tick();
             log_tick();
-            teleport_tick();
             clip_tick();
             if (frozen.on) frozen_tick();
         }
