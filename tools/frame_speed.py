@@ -329,6 +329,26 @@ private:
     }''' + source[end:]
 
 
+def pica_lane_names(source):
+    """Name the vertex lanes (lane1 to lane7) so perf and top -H tell them apart."""
+    source = once(source, '#include "sm3dl_atomic_wait.h"\n',
+                  '#include "sm3dl_atomic_wait.h"\n#ifdef __linux__\n#include <pthread.h>\n#endif\n')
+    return once(source, '    void loop(int lane) {\n        coherent_select_performance_cores();\n',
+                '    void loop(int lane) {\n        coherent_select_performance_cores();\n#ifdef __linux__\n'
+                '        char lane_name[16];\n        std::snprintf(lane_name, sizeof lane_name, "lane%d", lane);\n'
+                '        pthread_setname_np(pthread_self(), lane_name);\n#endif\n')
+
+
+def kernel_thread_names(source):
+    """Name each guest thread after its entry point (g plus the address), for perf and top -H."""
+    source = once(source, '#include <random>\n',
+                  '#include <random>\n#ifdef __linux__\n#include <cstdio>\n#include <pthread.h>\n#endif\n')
+    return once(source, '    lk.unlock();\n    fn(&t->ctx);\n',
+                '#ifdef __linux__\n    char thread_name[16];\n'
+                '    std::snprintf(thread_name, sizeof thread_name, "g%08x", unsigned(t->entry));\n'
+                '    pthread_setname_np(pthread_self(), thread_name);\n#endif\n    lk.unlock();\n    fn(&t->ctx);\n')
+
+
 def pica_lut_dirty(source):
     """Which lighting tables the game wrote since gpu.cpp last looked (gpu_lut_cache)."""
     source = once(source, 'uint32_t lighting_lut_version = 0;\n',
