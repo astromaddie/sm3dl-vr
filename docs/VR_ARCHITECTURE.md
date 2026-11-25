@@ -62,6 +62,7 @@ Per-eye 3D rendering doesn't need a rewrite. Every triangle reaches the host GPU
   - Scene and draw membership go through one request queue: `*(*(actor+0x18))` holds four sets, and `0x252b1c(queue, actor, kind)` moves the actor into set `kind` and out of its opposite (0 scene connect, 1 scene disconnect, 2 draw connect, 3 draw disconnect). `0x252b04` is kind 1, `0x24b938` kind 0, `0x250f7c` kind 2, `0x250f94` kind 3. A connect and a disconnect cancel in the queue, so a pair of requests that's never made leaves the draw exactly as it was.
 - How much it hides: in a 1-1 course tick the judge runs about 180 range tests, and about 160 say out of range. With the tests forced to "in range" (`SM3DL_VR_CLIP=off`, diagnostic only because it changes logic), one capture had 314 actor-sized draws reaching 16.6k units from the camera, the whole course. The same spot with clipping on had 43 reaching 3.3k. Coins, blocks, enemies and moving platforms all count as actors here, so the far part of the course is mostly missing its props and platforms.
 - What it would take for presentation only. Widening the judge itself (a bigger far distance, a wider frustum, or the capture camera put into the judge) is a logic change: clipped actors mostly don't move, so enemies and platforms further out would start moving earlier, the same as a ~2,000-unit activation radius getting bigger. The user picked the presentation-only route (2026-11-24): keep the judge as it is and keep clipped actors drawn, frozen in their last pose. That's built now (section 9). VR builds drop `startClipped`'s draw disconnect request and `endClipped`'s matching reconnect, and leave everything else (scene, sensors, effects) to the game. Since milestone 4 a frozen actor is drawn from a cache of one of its own frames, so it costs no vertex shading while it stays frozen (section 9).
+- 2026-11-25: the user reversed that. After wearing it, frozen enemies were "very obvious and jarring", and they asked for everything shown to move. The judge is widened now: its range tests also say "in range" within the play area's outer fade radius around the camera's target, plus a margin (section 11, "The play area"). So enemies and platforms wake earlier than the game would wake them, on purpose, and the frozen path is off by default.
 - Actors that start clipped didn't need a pose calculation in 1-1. No kept actor's draw sits at the origin, and the far coins, blocks, Goombas and platforms in the captures are in their resting poses (section 9). They seem to be posed once when they're placed, before the judge first runs. Other courses could still have an actor that isn't.
 - Inside the patch: it touches no culling code (`alon/research/build_glove_scale_candidate.py:178` is only a risk note).
 - In the runtime: the triangle path drops back faces by screen-space winding before upload (`cw/video/gpu/gpu.cpp:1376-1385`, plus the port's visible-part variant in `tools/prepare_runtime.py`). Seen from another eye that test is wrong, so the replay has to redo the cull on the GPU after the eye transform, and the CPU cull has to be skipped for captured draws.
@@ -147,7 +148,7 @@ Hard pieces, roughly in order of risk: CPU vertex shading speed on the Frame wit
 | Mario's gloves | "Hand" skeletons, patch's rigid palette and normaliser | Blended at 60 Hz | Same as world | Patch tests only |
 | Stencil shadow volumes | Stencil test on, colour writes off, same P | Port keeps them in phase with receivers | Replay with `E`, stencil intact | 1-1: 34 draws, identity exact, shadows stay in place in the orbit views |
 | Sky | The first 2 draws of the pass (80 triangles): unlit, no fog, same P. A closed sphere of radius 83,300 that follows the camera, its centre about 930 units above it | Game camera | `E` without its translation (at infinity) | 1-1, 8 captures: rays from the camera hit it in every direction, and no orbit view shows the clear colour |
-| Actors (enemies, coins, blocks, moving platforms) | World draws, per actor: `0x32fcec(draw object)` writes each actor's models into the frame's command buffer | Clipped in logic by the judge's frustum and a 2,000-unit far distance from the real camera (section 2); a clipped actor neither moves nor draws | Clipped actors stay drawn, frozen in their last pose (`SM3DL_VR_FROZEN`, on in VR builds), from a cache of one of their own frames drawn through `E`, and come alive when the judge lets them. Actors that move while clipped stay with the game | 1-1, four points: 80 to 122 world draws (79k to 88k vertices) without it, 339 to 360 (188k to 191k) with it; logic identical; the cache takes the shading back to the plain course's (section 9) |
+| Actors (enemies, coins, blocks, moving platforms) | World draws, per actor: `0x32fcec(draw object)` writes each actor's models into the frame's command buffer | Clipped in logic by the judge's frustum and a 2,000-unit far distance from the real camera (section 2); a clipped actor neither moves nor draws | Since 2026-11-25 the judge also wakes every actor within the play area's outer fade radius (plus a margin) of the camera's target, so everything drawn moves; actors past it are clipped by the game and not drawn. Before that, clipped actors stayed drawn, frozen, from a cache (`SM3DL_VR_FROZEN=1` still does that) | 1-1, four points: 80 to 122 world draws (79k to 88k vertices) without it, 339 to 360 (188k to 191k) with it; logic identical; the cache takes the shading back to the plain course's (section 9) |
 | Particles and billboards | Not identified | Face the game camera | Keep, check visually | Open |
 | Course HUD | 2D draws, w == 1 (5 in 1-1) | Port's widescreen HUD layout | HUD panel at table edge | 1-1 capture |
 | HUD at stereo depth | Flat untextured blended quads, one clip w per draw (285 to 288), depth test off, no P in the uniforms (10 in 1-1) | Drawn over the scene | HUD panel; skipped in the eye passes | 1-1 capture |
@@ -217,7 +218,9 @@ LOD: the capture camera picked the same draws as the game camera, so no lower LO
 
 ## 9. Frozen clipped actors (milestones 3 and 4)
 
-VR builds keep clipped actors drawn, frozen in their last pose (section 2 has the code). The wrapper is in `src/vr_camera.cpp`: `tools/vr_wrap.py` renames `0x250f94` (draw disconnect request) and `0x250f7c` (draw connect request), and the host versions drop the disconnect when its return address is `startClipped`'s (`0x27968c`, the same in every inlined copy), remember the actor, and drop that actor's next reconnect from `endClipped` (return `0x2798c0`). Any other draw request for a remembered actor goes through and forgets it. Scene, sensors and effects are left to the game, so a clipped actor still doesn't collide, and most don't move or animate (a few do anyway, see the cache below). `SM3DL_VR_FROZEN=0` turns it off, and `SM3DL_VR_FROZEN=log` logs each kept actor once with its placement name.
+Off by default since 2026-11-25, when the play area started waking every actor it draws (section 11, "The play area"); `SM3DL_VR_FROZEN=1` brings it back. What follows is how it worked while it was on.
+
+VR builds kept clipped actors drawn, frozen in their last pose (section 2 has the code). The wrapper is in `src/vr_camera.cpp`: `tools/vr_wrap.py` renames `0x250f94` (draw disconnect request) and `0x250f7c` (draw connect request), and the host versions drop the disconnect when its return address is `startClipped`'s (`0x27968c`, the same in every inlined copy), remember the actor, and drop that actor's next reconnect from `endClipped` (return `0x2798c0`). Any other draw request for a remembered actor goes through and forgets it. Scene, sensors and effects are left to the game, so a clipped actor still doesn't collide, and most don't move or animate (a few do anyway, see the cache below). `SM3DL_VR_FROZEN=0` turns it off, and `SM3DL_VR_FROZEN=log` logs each kept actor once with its placement name.
 
 In 1-1 it keeps about 185 actors drawn, mostly `Coin`, `BlockBrickCoin`, `BlockQuestionCoin`, grass and flowers, blocks, `Kuribo` (Goombas), `KuriboTail`, lifts, ropes, pipes, the goal pole and the castle flags. No other draw request ever touched a kept actor. The remembered list also keeps actors from the title and the map (about 90) after they're gone; that's harmless, since an entry only matters when the same address gets clipped and unclipped again.
 
@@ -345,6 +348,8 @@ So the eyes are 1,728 square, the runtime's recommended size. That's about 5 ms 
 
 The first headset build put the eye inside the level: 0.45 m per 1000 units made 1-1 room-sized. Now it's a miniature on a table in front of a seated player.
 
+Since 2026-11-25 the square table below is gone: the level fades out with distance around Mario instead, and every actor in the drawn area is awake ("The play area", next). The rest of this list is the table as it was, kept for the history.
+
 - The table is a 0.7 m square. Its top is 0.5 m below the recentred head and its centre 0.6 m in front, so you look down on it at about 40 degrees.
 - The level sits on it at 0.25 m per 1000 units, centred on the game camera's target. About 2,800 units around the target fit on the table, which in 1-1 is the stretch the game camera shows plus a bit. Mario is about 2.5 cm tall.
 - Past the table's sides, and more than 0.15 m below its top, the level is cut. The replay vertex stage gets five more clip distances, the four sides and the floor as planes, composed with each draw's way back to world space, so each is one dot product with the captured vertex. Planes are exact under clip-distance interpolation, so large ground triangles get a straight cut, which a radius test per vertex wouldn't give. A plain dark base fills the cut, so the cut reads as the edge of a model rather than a hole.
@@ -360,6 +365,44 @@ The pale translucent sheet over the near ground was fog. The eyes take the fog's
 Every world draw, translucent ones included, gets the four sides, the floor and a ceiling (`table_ceiling`, 0.6 m above the top). A dump from 1.5 m straight above shows nothing past the table. What looks like overhang at the near corners in the seated dumps is walls cut flush at the table's edge, seen in perspective from above.
 
 2026-11-25: the frozen cache's draws get the same cut. They're `WORLD` draws whose way back to world space is the cache's `(P_cap V_cap)^-1`, and `draw_list` composes the planes with it like any other draw. I checked it because the step walls at the start of 1-1, the slab past the left side and the ? block off the right side looked like they hung over. The first dump of a run now also writes the left eye with only the cached draws (`yaw0_cached.png`) and with only the live ones (`yaw0_live.png`). In 1-1's start frame the walls and the slab are live; the cache holds the ? block and a grass tuft. A dump from 1 m straight above with the cut on and off (`above`, `abovenoedge`, view `0:-90:0:0.5:-0.6`) shows the cut working: off, the left walls reach about 0.1 m further out and the rest of the course runs on past the square. On, what's left past the square is the walls' height in perspective. They're about 20 cm tall, cut flush at the side plane, and their tops are nearer the eye than the table top, so from the seat they lean out past the edge. The ? block floats above the right edge, inside the square. Nothing changed in the cut. A lower `table_ceiling` would cut tall walls lower, but that changes the look, so I've left it at 0.6.
+
+### The play area: a fade instead of the table's cut (2026-11-25)
+
+After wearing the square table the user asked for a bigger playfield, above all one that doesn't cut off the ground below Mario when he's up high, and for everything that's drawn to move: "If you're going to restrict how much of the playfield is shown, you might as well have all the enemies on-screen moving." They picked no cut at the sides: the level runs on past the table and fades out with distance. That replaces the square, its floor and ceiling cuts and the dark base, and it reverses the 2026-11-24 choice to keep the judge and freeze clipped actors (section 2 and section 9).
+
+What it is now (`src/vr_xr.cpp`, `src/vr_live_gpu.inc`, `src/vr_fade.hlsl`):
+
+- The play area is centred 0.7 m in front of the recentred head (`table_distance`, 0.6 before), its top 0.5 m below the head, at 0.25 m per 1000 units as before.
+- The level is drawn in full out to 0.5 m from the centre (`view_radius`, 2,000 units) and fades into the sky over the next 0.2 m (`fade_width`), so it's gone by 0.7 m (2,800 units). That's 1 m across in full and 1.4 m with the fade, against the old 0.7 m square (2,800 units across).
+- The fade is horizontal, a cylinder, so nothing below or above Mario is cut. The level also fades below 0.6 m under the table top (`view_below`, 2,400 units) and above 0.4 m over it (`view_above`, just under eye height), over the same width. Pits read as deep, and nothing tall comes up into your face.
+- Nothing past the fade is drawn. Six clip planes make a hexagon just outside the outer radius (planes cut big ground triangles exactly; a radius per vertex would cut them along chords inside the circle), and a draw whose world-space bounds lie wholly outside it, or wholly past the vertical fades, is skipped. The bounds come from each draw's raw vertices through its way back to world space, worked out once per new game frame on the headset thread. In 1-1 that skips about 5% of the world draws; most of the level's big pieces reach into the play area.
+- No base, no slab. There's no table edge for one to belong to any more, and a dark shape under the play area would show through pits as a slab. The level just ends in sky.
+
+How the fade is done, and why this way. One fullscreen pass per eye after the level: it reads the eye's depth, puts each pixel back in the play space, and blends the sky over it by how far out it is (smoothstep from the full radius to the outer one). The sky it blends in is the eye's own sky, the game's dome and its two cloud layers drawn alone into a quarter-size picture just before the eye (it's soft anyway). So the level fades into the sky behind it, like fog, with no blending or discard in the level's draws:
+
+- Fog to a flat colour in the fragment variants would mean rebuilding every variant's SPIR-V and the uber shader with a new input, and the flat fill colour shows as a band against the dome's gradient.
+- A screen-door dither needs discard in the variants, which turns Adreno's early depth test off (STEAM_FRAME.md, the 85% lesson), and a dither crawls in stereo.
+- Real alpha needs sorting and a blend in every variant, and shows the far level as a ghost.
+- The pass is per pixel from depth, so each eye fades the same world point by the same amount and there's nothing to shimmer. The quarter-size sky is a little softer than the full-size one where they meet, which doesn't show against clouds this soft.
+- What it can't do: a faded wall in front of something nearer the centre hides it behind sky, as fog would. In 1-1 the near-side fade band is the ground under the front of the play area, so it doesn't come up.
+- My first version redrew the sky draws over the level with the destination alpha as the blend factor. The sky is three draws, a dome and two blended cloud layers, and redrawn that way each layer replaced the one under it instead of compositing, so the sky behind the fade turned pale yellow (run `p2`). The sky picture replaced it.
+
+The HUD stays where the fade can't reach it: its groups sit over the far side with their outer corners 2 cm inside `view_radius` (0.375 m past the centre at the defaults, `hud_distance` adds to that), at `hud_height` over the top. They're drawn in the eye's own pass and depth-test against the level as before, and the fade pass sees their depth inside the full radius, so it leaves them alone.
+
+The height follows the ground (`table_transform`). The anchor's height was the camera's target smoothed over 1.2 s, and the table cut the level 0.15 m below it, so up on the step walls at the start of 1-1 the ground below Mario was cut away. Now the anchor's height is the lowest the target has been over the last 2 s, eased in over 1.5 s. A jump is up and down well inside 2 s, so the world doesn't bob; climbing onto a wall or a lift moves it down slowly once Mario has stayed up there, and a drop moves it at once. In 1-1 the game's camera target doesn't even rise with a plain jump (the dumps' `target height` stays at -1000 through a burst of six jumps), so the envelope mostly matters for walls, lifts and slopes. With no floor cut the ground below Mario is always there anyway; the envelope keeps it from sliding around.
+
+Everything drawn moves. The clipping judge's range tests (`0x33013c`, and `0x330134`, which the recompiler inlined) also answer "in range" for an actor within a cylinder around the game camera's target: the outer fade radius in game units plus 600 units for the anchor's lag behind the target, 3,400 units at the defaults, and 6,000 units up or down (`src/vr_camera.cpp`, `in_play_area`). The test reads the actor's position from `r1` (the range test passes it straight to `0x27cb64` with the judge's camera position) and the target from the active camera, in the logic tick, so it doesn't depend on the headset's timing. It's OR'd with the game's own test, so the game's camera and its own reach are unchanged, and actors past the cylinder are clipped as the game does it. The radius follows `view_radius`, `fade_width` and `table_scale` (`xr_wake_units`), so changing the size in the headset changes how far out things wake. `SM3DL_VR_WAKE=0` turns it off and `=<units>` fixes the radius.
+
+| Test (7152eae on the Frame, 1-1) | Result | Evidence |
+|---|---|---|
+| Logic, the 622-tick script, flat (`SM3DL_VR_XR=0`), with the play area waking actors and without (`SM3DL_VR_WAKE=0`) | Both play through: Mario's position, the camera and the course timer are identical on every tick from 0 to 621, the fall and respawn at 449 included. The logic RNG first differs at tick 82 and differs on 60 of the 623 ticks; the woken run makes 113 calls over the script against 66 without, which is woken enemies doing their own thing. No crash, no stall: 29.6 and 29.8 logic ticks a second over the script | `runs/l1`, `runs/l0` `state.csv` |
+| Judge | 10 to 23 range tests a tick answered "in range" by the play area that the game's own test had out, at a 3,400-unit radius | `play area tick` and `clip tick` lines |
+| Moving actors near the fade | Six dumps a second apart: the Goomba by the ? blocks walks and turns, the coins in the stream drift down it, a Cheep Cheep leaps | `g1` to `g6`, `g_sheet.png` |
+| Mario in the air | Ten dumps 0.3 s apart through a run of jumps: Mario at the top of a jump with his shadow and the ground under him | `j0` to `j9`, `jm_sheet.png` |
+| Fade all round, both eyes | Seated at yaw 0 and plus or minus 30, leaning in, from 0.9 m above (`above`), from behind and above (`behind`), and with the fade off (`abovenofade`, the hexagon's cut alone) and everything drawn (`abovenoedge`). Both eyes fade the same places; no ghost of the far level | `runs/p4/dumps` |
+| Silhouettes in the fade | Before taking the nearest depth of each pixel and its neighbours, a faded tree left a one-pixel dotted outline in the sky (its edge pixels carry its colour but the sky's depth). After, the outline is gone; a couple of two-pixel specks remain near its foot | `tree_zoom.png` (p3) against `edge_check.png` (p4) |
+
+The frozen path is off by default now (`SM3DL_VR_FROZEN=1` brings it back for comparison). With everything in the drawn area awake, a clipped actor is past the fade and isn't drawn, so there's nothing left to freeze, and the cache's own costs (the span bookkeeping, the checks, the second copy of each cached triangle) go with it. The code is still there behind the switch; the draw walk's camera, which the replay needs for every draw's way back to world space, is recorded either way now (it used to be the cache's).
 
 ### Game frames in VR (2026-11-24)
 
@@ -428,21 +471,23 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 
 | Key | Default | What it does |
 |---|---|---|
-| table_distance | 0.6 | metres from the head to the table's centre |
-| table_height | -0.5 | metres from the head to the table top |
+| table_distance | 0.7 | metres from the head to the play area's centre (0.6 before 2026-11-25) |
+| table_height | -0.5 | metres from the head to the table top (the ground Mario's been on) |
 | table_scale | 0.25 | metres per 1000 game units |
-| table_size | 0.7 | the square table's side in metres |
-| table_depth | 0.15 | metres below the top the level still shows |
-| table_ceiling | 0.6 | metres above the top the level still shows |
-| table_edge | 1 | 1 cuts the level at the table and draws the base, 0 shows it all |
+| view_radius | 0.5 | metres from the centre the level is drawn in full (2,000 units) |
+| fade_width | 0.2 | metres it fades into the sky over, past view_radius and the two below |
+| view_below | 0.6 | metres under the table top before the level starts to fade |
+| view_above | 0.4 | metres over the table top before it starts to fade |
+| view_fade | 1 | 1 fades the level out past those, 0 draws all of it (diagnostics) |
 | table_yaw | 0 | degrees on top of the camera's heading |
+| (retired) | | table_size, table_depth, table_ceiling and table_edge went with the square table on 2026-11-25; an old vr.ini that still has them is fine, they're ignored |
 | eye_size | 1728 | eye pixels, square (next launch) |
 | eye_rate | 0 | 0 draws every frame; 60 draws every other frame at 120 Hz |
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
 | snap_angle | 30 | degrees per table snap turn |
 | hud_mode | floating | floating: the course HUD over the far edge; monitor: the whole top screen on a small monitor there; off |
 | hud_height | 0.14 | metres from the table top to the HUD's top edge |
-| hud_distance | 0.03 | metres behind the table's far edge |
+| hud_distance | 0 | metres further out than its place over the far side (0: its outer corners just inside view_radius, where the fade can't reach) |
 | hud_scale | 1.0 | 1 is 1.25 mm per 3DS pixel |
 
 ### Controls
@@ -467,11 +512,12 @@ Changes from the right stick are saved to `vr.ini` a second after you let go.
 
 ### Wear test
 
-Seated, about 10 minutes in 1-1:
+Seated, about 10 minutes in 1-1 (2026-11-25, the play area):
 
 1. Launch SM3DLFrameVR, sit, and hold View for a second once the course shows to recentre.
-2. Check the table: it should sit below your eyes at a comfortable reach, with Mario and the area around him readable and the cut edge clean.
-3. Move your head side to side and lean in. The level should hold still on the table with solid depth, no swimming.
-4. Play the first half of 1-1. Note anything that pops, flickers or floats off the table, and the pale sheet at the near edge.
-5. Try the left grip with the right stick for scale and height, and snap turns, and say which settings felt right (they're in `vr.ini` afterwards).
-6. Check the HUD over the far edge: coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Pick up a few coins and a power-up you can keep in reserve, and say whether the numbers read at a glance from the seat, whether the groups sit at the right height and distance, and whether they get in the way of the level near the far edge (`hud_height`, `hud_distance` and `hud_scale` in `vr.ini`).
+2. Check the play area: the level around Mario should be drawn in full about half a metre each way and fade into the sky past that, with no edge, no slab under it and nothing hanging in the sky past the fade. Turn your head and lean in: the fade should stay put on the level and look the same in both eyes, with no shimmer or crawl.
+3. Climb the step walls at the start of 1-1 and stand on top for a few seconds, then jump off. The ground below should stay in view the whole time. The world should sink slowly once you've stood up there for a couple of seconds, and not bob with each jump.
+4. Watch the enemies and coins near the fade: the Goombas should walk and the coins in the stream drift. Nothing on the table should stand still in a pose and then jump when you get near.
+5. Play the first half of 1-1. Note anything that pops, flickers or behaves oddly now that enemies wake earlier (a Goomba walking off somewhere strange, a lift out of step), and anything tall that comes up too close to your face near the front.
+6. Try the left grip with the right stick for scale and height, and snap turns. Say whether the drawn area feels big enough and the fade wide enough (`view_radius`, `fade_width` in `vr.ini`; a bigger scale wakes things further out too).
+7. Check the HUD over the far side: coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Pick up a few coins and a power-up you can keep in reserve, and say whether the numbers read at a glance from the seat, whether the groups sit at the right height and distance, and whether they get in the way of the level near the far edge (`hud_height`, `hud_distance` and `hud_scale` in `vr.ini`).
