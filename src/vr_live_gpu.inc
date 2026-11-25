@@ -821,7 +821,7 @@ void motion_match(Frame &f, const Frame &a) {
 
 // the motion log's rows: one for each eye frame, one for each new frame
 void motion_log(const Frame &f, const VrLiveInfo &info);
-void motion_log_frame(const Frame &f);
+void motion_log_frame(const Frame &f, const Frame *a);
 
 // a new frame on the smoothed timeline: publish times jitter with the command thread's load, the
 // game's frames much less, so the eyes pace by a steady clock that follows the publish times slowly
@@ -1210,7 +1210,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
         if (vrl::hist.empty() || vrl::hist.back() != sp) vrl::hist.push_back(sp);
         while (vrl::hist.size() > 3) vrl::hist.pop_front();
         vrl::stats.ingest_ms += (now_ns() - ingest_t0) / 1e6;
-        vrl::motion_log_frame(f);
+        vrl::motion_log_frame(f, a);
     }
     // which two frames this eye frame shows, and where between them: the display time a game
     // frame and a margin behind now. Both eyes draw the same.
@@ -1767,16 +1767,20 @@ int motion_pick(const Frame &fr) {
     return best;
 }
 
-// every new frame as it comes in (the eyes may take several at once in standby)
-void motion_log_frame(const Frame &f) {
+// every new frame as it comes in (the eyes may take several at once in standby), with the same
+// draw in the frame before as the blend matched it (a, the same as b when unmatched)
+void motion_log_frame(const Frame &f, const Frame *a) {
     if (!motion_csv) return;
     const int i = motion_pick(f);
-    double b[3] = {};
+    double b[3] = {}, p[3] = {};
     if (i >= 0) motion_mean(f, f.draws[size_t(i)], b);
-    std::fprintf(motion_csv, "frame,%lld,%llu,%llu,%llu,%lld,%.0f,0,%016llx,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,0,0,0,%.3f,%.3f,%.3f,0,0,%d\n",
+    std::memcpy(p, b, sizeof p);
+    if (i >= 0 && a && f.prev.size() == f.draws.size() && f.prev[size_t(i)] >= 0 && f.prev_pub == a->pub)
+        motion_mean(*a, a->draws[size_t(f.prev[size_t(i)])], p);
+    std::fprintf(motion_csv, "frame,%lld,%llu,%llu,%llu,%lld,%.0f,0,%016llx,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,0,0,%d\n",
                  (long long)now_ns(), (unsigned long long)f.pub, (unsigned long long)f.prev_pub, (unsigned long long)f.pub,
                  (long long)f.stamp, f.smooth, (unsigned long long)(i >= 0 ? f.draws[size_t(i)].ident : 0),
-                 i >= 0 ? f.draws[size_t(i)].count : 0, b[0], b[1], b[2], b[0], b[1], b[2], double(f.pau[3]), double(f.pau[4]),
+                 i >= 0 ? f.draws[size_t(i)].count : 0, b[0], b[1], b[2], b[0], b[1], b[2], p[0], p[1], p[2], double(f.pau[3]), double(f.pau[4]),
                  double(f.pau[5]), i >= 0 && f.prev.size() == f.draws.size() ? f.prev[size_t(i)] : -2);
 }
 
