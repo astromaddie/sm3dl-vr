@@ -225,8 +225,17 @@ void copy_course_reserve(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *bottom_lcd) 
 
     // The power-up is a 3D model on the lower LCD. Copy the inside of the
     // slot from the finished image so the model keeps its depth and animation.
+    // The headset's floating HUD has no screen behind it: there the copy takes
+    // the slot's whole rim and keys out the lower screen's white backdrop.
+#ifdef SM3DL_VR_LIVE
+    const bool keyed = vrl::hud_on.load(std::memory_order_relaxed);
+    // SM3DL_VR_SLOT_TEST=1 copies the empty slot too (its ring and caption), to check the key
+    static const bool slot_test = std::getenv("SM3DL_VR_SLOT_TEST") != nullptr;
+#else
+    constexpr bool keyed = false, slot_test = false;
+#endif
     constexpr float scale = COURSE_HUD_SCALE * hud_reserve_scale;
-    constexpr float radius = 65.0f;
+    const float radius = keyed ? 74.0f : 65.0f;
     const int extent = int(std::ceil(radius * scale));
     constexpr int center_x = hud_target_w / 2, center_y = hud_reserve_x * COURSE_HUD_SCALE;
     const SDL_Rect scissor{center_x - extent, center_y - extent, 2 * extent, 2 * extent};
@@ -240,7 +249,8 @@ void copy_course_reserve(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *bottom_lcd) 
     const SDL_GPUTextureSamplerBinding source{bottom_lcd, linear_clamp};
     SDL_BindGPUFragmentSamplers(pass, 0, &source, 1);
     const BlitUniforms u{{float(center_x), float(center_y), 1 / scale, radius},
-                        {4, reserve_center_x, reserve_center_y, (hud_parts & hud_reserve_caption) != 0}};
+                        {keyed ? 12 : 4, reserve_center_x, reserve_center_y,
+                         (hud_parts & hud_reserve_caption) != 0 && !(keyed && slot_test)}};
     SDL_PushGPUFragmentUniformData(cmd, 0, &u, sizeof u);
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);

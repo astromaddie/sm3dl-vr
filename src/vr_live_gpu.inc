@@ -525,6 +525,7 @@ namespace vrl {
 
 SDL_GPUShader *vs_eye = nullptr, *vs_panel = nullptr, *fs_panel = nullptr;
 SDL_GPUGraphicsPipeline *panel_pipe = nullptr, *fill_pipe = nullptr, *back_pipe = nullptr;
+SDL_GPUGraphicsPipeline *front_pipe = nullptr; // the panels over everything: no depth target
 SDL_GPUTexture *fill_tex = nullptr; // 1x1: the sky colour behind everything (the eyes' first draw)
 bool fill_ready = false;
 // diagnostics: draw only these kinds, or only this draw, or only blended draws without depth writes
@@ -690,6 +691,13 @@ void init_headset() {
     info.target_info.depth_stencil_format = depth_format;
     panel_pipe = SDL_CreateGPUGraphicsPipeline(dev, &info);
     if (!panel_pipe) LOG("vr: panel pipeline: %s", SDL_GetError());
+    {
+        SDL_GPUGraphicsPipelineCreateInfo fi = info;
+        fi.depth_stencil_state.enable_depth_test = fi.depth_stencil_state.enable_depth_write = false;
+        fi.target_info.has_depth_stencil_target = false;
+        front_pipe = SDL_CreateGPUGraphicsPipeline(dev, &fi);
+        if (!front_pipe) LOG("vr: front panel pipeline: %s", SDL_GetError());
+    }
     // the sky fill behind everything: no depth test or write, no blend
     info.depth_stencil_state.enable_depth_test = false;
     info.depth_stencil_state.enable_depth_write = false;
@@ -1174,38 +1182,49 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
         if (vrl::dbg_mask >= 0) mask = vrl::dbg_mask;
         vrl::draw_list(pass, cmd, *vrl::eye_frame, mask, world, sky, w, h, area);
     }
-    if (vrl::panel_pipe && npanels) {
+    // the panels, those in the level's depth now and those over everything (front) at the end
+    int nfront = 0;
+    auto draw_panels = [&](SDL_GPURenderPass *rp, SDL_GPUGraphicsPipeline *pipe, bool front) {
         SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
-        SDL_SetGPUViewport(pass, &vp);
-        SDL_BindGPUGraphicsPipeline(pass, vrl::panel_pipe);
+        SDL_SetGPUViewport(rp, &vp);
+        SDL_BindGPUGraphicsPipeline(rp, pipe);
         for (int i = 0; i < npanels; i++) {
             const VrPanel &p = panels[i];
-            if (!p.tex && !p.solid) continue;
+            if ((!p.tex && !p.solid) || (p.front && vrl::front_pipe) != front) continue;
             struct {
                 float mvp[16];
                 float uv[4];
             } vu;
             std::memcpy(vu.mvp, p.mvp, sizeof vu.mvp);
             std::memcpy(vu.uv, p.uv, sizeof vu.uv);
-            float fu[8] = {p.min_alpha, p.premultiplied ? 1.0f : 0.0f, p.solid ? 1.0f : 0.0f, 0,
+            float fu[8] = {p.min_alpha, p.premultiplied ? 1.0f : 0.0f, p.solid ? 1.0f : 0.0f, p.fade,
                            p.color[0], p.color[1], p.color[2], p.color[3]};
             SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof vu);
             SDL_PushGPUFragmentUniformData(cmd, 0, fu, sizeof fu);
             SDL_GPUTextureSamplerBinding b{p.tex ? p.tex : dummy_tex,
                                            p.mip && vrl::hud_sampler ? vrl::hud_sampler : linear_clamp};
-            SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
-            SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+            SDL_BindGPUFragmentSamplers(rp, 0, &b, 1);
+            SDL_DrawGPUPrimitives(rp, 6, 1, 0, 0);
         }
-    }
+    };
+    for (int i = 0; i < npanels; i++) nfront += panels[i].front && vrl::front_pipe;
+    if (vrl::panel_pipe && npanels > nfront) draw_panels(pass, vrl::panel_pipe, false);
     // the rims' depth for the fade, last, so nothing in the eye tests against it. Their clear parts
     // write depth too: over the sky that fades sky into sky, and inside the full draw it's skipped
     if (fade) vrl::draw_list(pass, cmd, *vrl::eye_frame, 1 << vrl::WORLD, world, sky, w, h, area, 2);
     SDL_EndGPURenderPass(pass);
-    if (!fade) return;
-    // the play area's fade: the sky picture blended over the level by how far out each pixel is,
-    // from the depth. The HUD panels sit inside view_radius, so they're kept.
     SDL_GPUColorTargetInfo ft{};
     ft.texture = color, ft.load_op = SDL_GPU_LOADOP_LOAD, ft.store_op = SDL_GPU_STOREOP_STORE;
+    if (!fade) {
+        if (nfront) {
+            pass = SDL_BeginGPURenderPass(cmd, &ft, 1, nullptr);
+            draw_panels(pass, vrl::front_pipe, true);
+            SDL_EndGPURenderPass(pass);
+        }
+        return;
+    }
+    // the play area's fade: the sky picture blended over the level by how far out each pixel is,
+    // from the depth, then the front panels (the floating HUD) over it in the same pass
     pass = SDL_BeginGPURenderPass(cmd, &ft, 1, nullptr);
     SDL_GPUViewport vp{0, 0, float(w), float(h), 0, 1};
     SDL_SetGPUViewport(pass, &vp);
@@ -1225,6 +1244,7 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
     SDL_GPUTextureSamplerBinding b[2] = {{depth, nearest_clamp}, {vrl::sky_tex, linear_clamp}};
     SDL_BindGPUFragmentSamplers(pass, 0, b, 2);
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    if (nfront) draw_panels(pass, vrl::front_pipe, true);
     SDL_EndGPURenderPass(pass);
     vrl::stats.faded++;
 }

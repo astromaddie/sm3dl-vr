@@ -333,6 +333,8 @@ The eye now has three passes: the quarter-size sky picture (0.05 ms), the level 
 
 2026-11-25: the eyes draw the game's stencil shadows now. The volumes always reached the eyes, but the full-screen quads that darken the marked pixels were going to the HUD atlas, so the eyes had no shadows at all. Details in VR_ARCHITECTURE.md, section 11, "Shadows in the eyes".
 
+2026-11-25: the HUD floats in front of the play area now (`hud_range` 0.6 m, `hud_pitch` 12 degrees; `hud_height` and `hud_distance` are retired) and is drawn over the level, the right bumper uses the reserve item, and the reserve slot loses the lower screen's white backdrop. VR_ARCHITECTURE.md, "The HUD in front", has the details and numbers.
+
 In VR the game draws 30 frames a second (`game_frames`), which holds 29.9 logic updates a second standing and running in 1-1 with the eyes at 1728 and 90 Hz. Drawing all 60 left it at 20 to 28, slow motion; the measurements and how the skip works are in VR_ARCHITECTURE.md (Game frames in VR).
 
 Two things from the first build's profile:

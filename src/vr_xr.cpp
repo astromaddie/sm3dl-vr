@@ -95,11 +95,11 @@ struct Settings {
     int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
     int snap_angle = 30;
     int move_relative = 1;       // 1: the left stick moves Mario relative to where you stand; 0: to the game camera
-    int hud_mode = 0;            // 0 floating: the course HUD's groups over the table's far edge;
-                                 // 1 monitor: the whole top screen on a small monitor there; 2 off
-    float hud_height = 0.14f;    // metres from the table top to the HUD's top edge
-    float hud_distance = 0.0f;   // metres further than its place over the far side (0: its corners just inside view_radius)
-    float hud_scale = 1.0f;      // 1: 1.25 mm per 3DS pixel (digits about 1 degree tall from the seat)
+    int hud_mode = 0;            // 0 floating: the course HUD's groups between you and the play area;
+                                 // 1 monitor: the whole top screen on a small monitor on its far side; 2 off
+    float hud_range = 0.6f;      // metres from the recentred head to the floating HUD
+    float hud_pitch = 12.0f;     // degrees below straight ahead to the HUD's top edge
+    float hud_scale = 1.0f;      // 1: 1.1 mrad per 3DS pixel (digits about 1 degree tall, whatever hud_range)
 } cfg;
 const char *HUD_MODES[] = {"floating", "monitor", "off"};
 std::set<std::string> edited;
@@ -108,8 +108,8 @@ std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
-                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "move_relative", "hud_mode", "hud_height",
-                      "hud_distance", "hud_scale"};
+                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "move_relative", "hud_mode", "hud_range",
+                      "hud_pitch", "hud_scale"};
 
 void set_key(const std::string &k, const std::string &v) {
     float f = std::strtof(v.c_str(), nullptr);
@@ -130,8 +130,8 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "hud_mode") {
         for (int m = 0; m < 3; m++)
             if (v.find(HUD_MODES[m]) != std::string::npos) cfg.hud_mode = m;
-    } else if (k == "hud_height") cfg.hud_height = std::clamp(f, -0.2f, 0.6f);
-    else if (k == "hud_distance") cfg.hud_distance = std::clamp(f, -0.3f, 1.0f);
+    } else if (k == "hud_range") cfg.hud_range = std::clamp(f, 0.3f, 2.0f);
+    else if (k == "hud_pitch") cfg.hud_pitch = std::clamp(f, -30.0f, 60.0f);
     else if (k == "hud_scale") cfg.hud_scale = std::clamp(f, 0.3f, 3.0f);
 }
 std::string get_key(const std::string &k) {
@@ -151,8 +151,8 @@ std::string get_key(const std::string &k) {
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
     else if (k == "move_relative") std::snprintf(b, sizeof b, "%d", cfg.move_relative);
     else if (k == "hud_mode") std::snprintf(b, sizeof b, "%s", HUD_MODES[cfg.hud_mode]);
-    else if (k == "hud_height") std::snprintf(b, sizeof b, "%.3f", cfg.hud_height);
-    else if (k == "hud_distance") std::snprintf(b, sizeof b, "%.3f", cfg.hud_distance);
+    else if (k == "hud_range") std::snprintf(b, sizeof b, "%.3f", cfg.hud_range);
+    else if (k == "hud_pitch") std::snprintf(b, sizeof b, "%.1f", cfg.hud_pitch);
     else if (k == "hud_scale") std::snprintf(b, sizeof b, "%.2f", cfg.hud_scale);
     else b[0] = 0;
     return b;
@@ -344,7 +344,7 @@ struct Eye {
 struct Pad {
     uint32_t buttons = 0;
     float lx = 0, ly = 0;
-    bool reserve = false; // a D-pad Up press, for the reserve item tap
+    bool reserve = false; // a right bumper or D-pad Up press, for the reserve item tap
 };
 
 struct DiagView {
@@ -563,7 +563,7 @@ void create_actions() {
                 make(xr.a, "button_b", "B (Jump)", B) && make(xr.b, "button_a", "A (Jump)", B) &&
                 make(xr.x, "button_y", "Y (Run and Grab)", B) && make(xr.y, "button_x", "X (Run and Grab)", B) &&
                 make(xr.trig_l, "button_l", "L (Crouch)", F) && make(xr.trig_r, "button_r", "R (Crouch)", F) &&
-                make(xr.bump_l, "button_zl", "ZL", B) && make(xr.bump_r, "button_zr", "ZR", B) &&
+                make(xr.bump_l, "button_zl", "ZL", B) && make(xr.bump_r, "reserve_item", "Reserve Item", B) &&
                 make(xr.grip_l, "adjust", "Adjust the Table", F) && make(xr.grip_r, "button_r_grip", "R (Grip)", F) &&
                 make(xr.menu, "start", "Start", B) && make(xr.view_btn, "select_recentre", "Select and Recentre", B) &&
                 make(xr.dpad[0], "dpad_up", "D-Pad Up and Reserve Item", B) && make(xr.dpad[1], "dpad_down", "D-Pad Down", B) &&
@@ -615,9 +615,10 @@ void create_actions() {
     LOG("[openxr] controller actions %s", xr.actions ? "attached" : "unavailable");
 }
 
-void buzz(float amplitude, double seconds) {
+void buzz(float amplitude, double seconds, int only_hand = -1) {
     if (!xr.actions) return;
     for (int h = 0; h < 2; h++) {
+        if (only_hand >= 0 && h != only_hand) continue;
         XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
         v.amplitude = amplitude;
         v.duration = XrDuration(seconds * 1e9);
@@ -815,7 +816,9 @@ void sync_actions(double dt) {
     if (xr.trig_held[0]) b |= BTN_L;
     if (xr.trig_held[1] || float_state(xr.grip_r) > 0.6f) b |= BTN_R;
     if (bool_state(xr.bump_l)) b |= BTN_ZL;
-    if (bool_state(xr.bump_r)) b |= BTN_ZR;
+    // the right bumper uses the reserve item (the 3DS game has no ZR), with a short tick
+    static bool bump_was = false;
+    const bool bump = bool_state(xr.bump_r);
     if (bool_state(xr.menu)) b |= BTN_START;
     static bool up_was = false;
     const bool up = bool_state(xr.dpad[0]);
@@ -869,8 +872,10 @@ void sync_actions(double dt) {
     std::lock_guard lk(xr.pad_lock);
     xr.pad.buttons = b;
     xr.pad.lx = lm.x, xr.pad.ly = lm.y;
-    if (up && !up_was) xr.pad.reserve = true;
+    if ((up && !up_was) || (bump && !bump_was)) xr.pad.reserve = true;
     up_was = up;
+    if (bump && !bump_was) buzz(0.35f, 0.025, 1);
+    bump_was = bump;
     if (!xr.profile_logged) {
         XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
         if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(xr.session, xr.hands[1], &ps)) && ps.interactionProfile) {
@@ -1036,7 +1041,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
-    float t_dist, t_height, h_height, h_distance, h_scale;
+    float t_dist, t_height, h_range, h_pitch, h_scale;
     int h_mode;
     pica::gpu::VrArea area;
     bool limit = true;
@@ -1045,7 +1050,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         t_dist = cfg.table_distance, t_height = cfg.table_height;
         area.radius = cfg.view_radius, area.fade = cfg.fade_width, area.below = cfg.view_below, area.above = cfg.view_above;
         area.fade_on = cfg.view_fade != 0;
-        h_mode = cfg.hud_mode, h_height = cfg.hud_height, h_distance = cfg.hud_distance, h_scale = cfg.hud_scale;
+        h_mode = cfg.hud_mode, h_range = cfg.hud_range, h_pitch = cfg.hud_pitch, h_scale = cfg.hud_scale;
     }
     // The left stick, relative to where you stand: "up" is from your head toward the play area's
     // centre (walk round the table and it follows), easing to your head's facing when you lean in
@@ -1120,9 +1125,11 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         pica::gpu::VrArea eye_area = area;
         to_float(inverse(pv), eye_area.unproject);
         if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
-            // the floating HUD: the game's own HUD sprites in a few groups hanging over the far
-            // edge, at its depth, each group turned to face the seated head (like a scoreboard over
-            // a diorama). Crops are in 3DS pixels: the top screen's corner counters where their
+            // the floating HUD: the game's own HUD sprites in a few groups hanging between you and
+            // the play area, hud_range from the recentred head with their top edges hud_pitch below
+            // straight ahead, each group turned to face the seated head. They're drawn over
+            // everything (after the fade, no depth test), so the level never covers them, and
+            // they're nearer than anything they cover. Crops are in 3DS pixels: the top screen's corner counters where their
             // draws are this frame and, from the lower screen's course strip (laid out by
             // course_hud_gpu.inc), the Star Medals with the reserve item, and the lives.
             struct Crop {
@@ -1132,21 +1139,26 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             const Crop coins{info.hud_left[0], info.hud_left[1], info.hud_left[2], info.hud_left[3], false};
             const Crop timer{info.hud_right[0], info.hud_right[1], info.hud_right[2], info.hud_right[3], false};
             const Crop medals{0, 0, 134, 40, true}, lives{140, 0, 78, 40, true};
-            const double s = 0.00125 * h_scale; // metres per 3DS pixel
-            // over the far side, with its outer corners just inside view_radius, so the fade
-            // never reaches it and it depth-tests against the level as before
-            const double side = 0.30, in = std::max(0.0, double(area.radius) - 0.02);
-            const double top_y = t_height + h_height, z = -t_dist - std::sqrt(std::max(0.0, in * in - side * side)) - h_distance;
-            // one group: its quads stacked downward from its top edge, centred on x
-            auto group = [&](double cx, std::initializer_list<Crop> crops, double align) {
+            const double R = h_range, s = 0.0011 * R * h_scale; // metres per 3DS pixel
+            const double side = 15.5 * kPi / 180, top_down = h_pitch * kPi / 180; // the outer edges, the top edge
+            // leaning in close fades it out, so it never fills your view
+            const XrVector3f &eye = view.pose.position;
+            // one group: its quads stacked downward from its top edge; `at` is its centre's turn
+            // to the right of straight ahead
+            auto group = [&](double at, std::initializer_list<Crop> crops, double align) {
                 double gh = 0, gw = 0;
                 auto shown = [&](const Crop &c) { return c.w > 0 && (!c.strip || info.hud_strip); };
                 for (const Crop &c : crops)
                     if (shown(c)) gh += c.h * s, gw = std::max(gw, c.w * s);
                 if (gh <= 0) return;
-                const double cy = top_y - gh / 2;
+                const double down = top_down + gh / 2 / R, flat = R * std::cos(down);
+                const double cx = flat * std::sin(at), cy = -R * std::sin(down), z = -flat * std::cos(at);
                 const double face = std::atan2(cx, -z), lean = std::atan2(-cy, std::hypot(cx, z));
                 const M4 frame = mul(translate(cx, cy, z), mul(rot_y(-face), rot_x(-lean)));
+                const double gap = std::sqrt((eye.x - cx) * (eye.x - cx) + (eye.y - cy) * (eye.y - cy) +
+                                              (eye.z - z) * (eye.z - z));
+                const float fade = float(std::clamp((0.3 * R / 0.6 - gap) / (0.12 * R / 0.6), 0.0, 1.0));
+                if (fade >= 1) return;
                 double y = gh / 2;
                 for (const Crop &c : crops) {
                     if (!shown(c)) continue;
@@ -1156,14 +1168,14 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
                     panels[np].uv[0] = float(c.x * k / info.hud_w), panels[np].uv[1] = float((c.y + oy) * k / info.hud_h);
                     panels[np].uv[2] = float(c.w * k / info.hud_w), panels[np].uv[3] = float(c.h * k / info.hud_h);
                     panels[np].tex = info.hud_tex, panels[np].min_alpha = 0, panels[np].premultiplied = true;
-                    panels[np].mip = true;
+                    panels[np].mip = true, panels[np].front = true, panels[np].fade = fade;
                     np++;
                     y -= h;
                 }
             };
-            group(-side + std::max(coins.w, lives.w) * s / 2, {coins, lives}, -1);
+            group(-side + std::max(coins.w, lives.w) * s / 2 / R, {coins, lives}, -1);
             group(0, {medals}, 0);
-            group(side - timer.w * s / 2, {timer}, 1);
+            group(side - timer.w * s / 2 / R, {timer}, 1);
         } else if (xr.course && h_mode == 1 && top && lw) {
             // the monitor: the whole top screen on a small screen standing on the far edge's rim,
             // leaning back to face the seated head

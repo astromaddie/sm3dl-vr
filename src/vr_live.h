@@ -1,6 +1,7 @@
 // The live table replay (src/vr_live_gpu.inc, inside gpu.cpp) as the OpenXR host (src/vr_xr.cpp)
 // sees it. Everything here runs on the headset thread unless it says otherwise.
 #pragma once
+#define SM3DL_VR_LIVE 1 // course_hud_gpu.inc keys the reserve slot for the headset's HUD
 
 #include <SDL3/SDL_gpu.h>
 #include <cstdint>
@@ -39,6 +40,8 @@ struct VrPanel {
     bool premultiplied = true;
     bool solid = false;    // a flat colour instead of a texture
     bool mip = false;      // sample with mipmaps (the HUD atlas)
+    bool front = false;    // over everything: after the play area's fade, with no depth test (the floating HUD)
+    float fade = 0;        // 0 shown, 1 gone
     float color[4] = {};
 };
 

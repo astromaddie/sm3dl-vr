@@ -20,7 +20,15 @@ float4 main(float4 position : SV_Position) : SV_Target0 {
             const float3 rim = Source.SampleLevel(Filter, (center - float2(0, 70)) / lcd_size, 0).rgb;
             if (min(rim.r, rim.g) - rim.b < 0.4) discard;
         }
-        return float4(Source.SampleLevel(Filter, (center + offset) / lcd_size, 0).rgb, 1.0);
+        const float3 c = Source.SampleLevel(Filter, (center + offset) / lcd_size, 0).rgb;
+        if ((Mode.x & 8) != 0) {
+            // Key out the lower screen's white backdrop (premultiplied), keeping
+            // the rim and the item.
+            const float lo = min(c.r, min(c.g, c.b)), spread = max(c.r, max(c.g, c.b)) - lo;
+            const float clear = smoothstep(0.88, 0.94, lo) * (1.0 - smoothstep(0.03, 0.06, spread));
+            return float4(c * (1.0 - clear), 1.0 - clear);
+        }
+        return float4(c, 1.0);
     }
     int x = int(Size.y) - 1 - int(position.y);
     int y = (Mode.x & 1) != 0 ? int(Size.x) - 1 - int(position.x) : int(position.x);
