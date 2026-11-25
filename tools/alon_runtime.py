@@ -7,7 +7,8 @@ from coherent_pica_fast import coherent_pica_fast
 from coherent_timer import coherent_timer
 from frame_speed import (gpu_fence, gpu_lut_cache, gpu_luts, gpu_opaque_variant, gpu_spec_variants, gpu_stats,
                          gpu_vertex_buffer,
-                         internal_lut_dirty, kernel_thread_names, pica_chunked_workers, pica_lane_names, pica_lut_dirty, pica_mid_draws, pica_stats,
+                         internal_lut_dirty, kernel_thread_names, pica_big_core, pica_chunked_workers,
+                         pica_lane_names, pica_lut_dirty, pica_mid_draws, pica_stats,
                          pica_workers)
 from prepare_runtime import edit, prepare
 
@@ -166,7 +167,7 @@ def main():
     edit(src / 'video/pica.cpp', coherent_pica_fast)
     edit(src / 'kernel/kernel.cpp', lambda source: kernel_thread_names(coherent_timer(source)))
     edit(src / 'video/pica.cpp',
-         lambda source: pica_lane_names(pica_lut_dirty(pica_mid_draws(pica_chunked_workers(pica_workers(pica_stats(source)))))))
+         lambda source: pica_big_core(pica_lane_names(pica_lut_dirty(pica_mid_draws(pica_chunked_workers(pica_workers(pica_stats(source))))))))
     edit(src / 'video/internal.h', internal_lut_dirty)
     pica_frag = src / 'video/gpu/shaders/pica.frag'
     edit(src / 'video/gpu/gpu.cpp', lambda source: gpu_spec_variants(gpu_opaque_variant(

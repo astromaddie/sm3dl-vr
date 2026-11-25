@@ -339,6 +339,23 @@ def pica_lane_names(source):
                 '        pthread_setname_np(pthread_self(), lane_name);\n#endif\n')
 
 
+def pica_big_core(source):
+    """Command lists run on the biggest core and the vertex lanes stay off it (src/sm3dl_big_core.h)."""
+    source = once(source, '#include "sm3dl_atomic_wait.h"\n',
+                  '#include "sm3dl_atomic_wait.h"\n#include "sm3dl_big_core.h"\n')
+    # (the VR build puts its skipped-frame check in front of this)
+    source = once(source, 'void run_command_list(uint32_t addr, uint32_t size) {\n',
+                  'void run_command_list(uint32_t addr, uint32_t size) {\n'
+                  '    const sm3dl_big_core::ListScope big_core;\n')
+    source = once(source, '        uint64_t seen = 0;\n        for (;;) {\n',
+                  '        uint64_t seen = 0;\n        int placed = -1;\n        for (;;) {\n')
+    return once(source, '            if (!state[lane].compare_exchange_strong(expected, RUNNING, std::memory_order_acq_rel)) continue;\n'
+                        '            take(*job, job_count);\n',
+                '            if (!state[lane].compare_exchange_strong(expected, RUNNING, std::memory_order_acq_rel)) continue;\n'
+                '            sm3dl_big_core::place_lane(placed);\n'
+                '            take(*job, job_count);\n')
+
+
 def kernel_thread_names(source):
     """Name each guest thread after its entry point (g plus the address), for perf and top -H."""
     source = once(source, '#include <random>\n',
