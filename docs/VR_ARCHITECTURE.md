@@ -472,7 +472,43 @@ So in VR the game draws 30 frames a second (`game_frames`, default 30). The 60 f
 | 30 game frames, standing | 59.8 | 29.9 | about 510 ms/s | 90.0, 0 |
 | 30 game frames, running | 59.8 | 29.9 | about 510 ms/s | 90.0, 0 |
 
-Exactly 599 top frames drawn and 599 skipped every 10 s. Logic with the 622-tick input script (SM3DL_VR_SCRIPT, the state log keyed by tick from the script's start): 30 against 60 game frames, identical on every tick except 0 and 1, the course timer at load, the same split as section 10. The table's motion is 30 Hz now; head motion stays at 90.
+Exactly 599 top frames drawn and 599 skipped every 10 s. Logic with the 622-tick input script (SM3DL_VR_SCRIPT, the state log keyed by tick from the script's start): 30 against 60 game frames, identical on every tick except 0 and 1, the course timer at load, the same split as section 10. The table's motion is 30 Hz now; head motion stays at 90. (2026-11-25: not so. The eyes still get 60 frames a second; see the next section.)
+
+### Motion between game frames (2026-11-25)
+
+Jumps looked choppy. Measuring it showed the eyes get a new game frame every 16.7 ms, not every 33: with `game_frames` 30 the replay is still fed 60 frames a second (the frames' publish times in the motion log, median gap 16.69 ms, and Mario's position changes on every one of them while he moves). The skip counts two top transfers a dispatch (599 drawn and 599 skipped in 10 s at 59.8 dispatches), so it looks like it leaves out the second of each pair rather than every other frame; I haven't looked at what that second transfer is. It still saves the command thread about 230 ms/s and logic holds 29.9, so I've left it alone; the row above that says the table's motion is 30 Hz is wrong. 60 frames on a 90 Hz display is the choppiness: each game frame shows for two eye frames, then one, then two, so a third of the eye frames repeat the last one and Mario's steps come unevenly.
+
+Drawing more game frames doesn't help and isn't affordable anyway: `game_frames` 60 on the current build drops logic to 20 to 23 updates a second in 1-1 (run `base60`, command thread 775 to 790 ms/s against about 550).
+
+So the eyes blend now (`motion_interp`, default 1, `src/vr_live_gpu.inc`). Each eye frame shows the scene at one time a game frame and a small margin behind now, between the two frames around that time:
+
+- Every world draw of the newer frame is paired with the same draw in the frame before: the same vertex and index buffers, shader, pipeline state, texture and vertex count, and among several instances of one model (the coins, the Goombas) the nearest, paired closest first over all of them. Each frame's vertices are already turned back into world space for the play area's bounds, so pairing costs about 0.4 ms a frame.
+- A paired draw gets the frame before's vertices as a second vertex stream and the matrix from that draw's captured clip space to this one's, and `vr_replay.hlsl` blends the two in world space before anything else. Draws that aren't paired (something new, gone or changed) show the newer frame as it is.
+- A paired draw whose vertices moved more than 400 units between the two frames, or more than 200 apart from the draw's own move, snaps to the newer frame instead (both scale with the time between them). The restart after a fall goes through frames with no world draws, so there's nothing to pair across it. The table's anchor and heading come from the game camera and blend the same way unless it jumped.
+- The shown time runs on a smoothed copy of the frames' publish times, which jitter with the command thread's load. The margin follows how late frames have come lately (each eye frame, how long the next one has been due), falls back 1 ms a second and stays between 2 and 12 ms. The first version had a fixed 4 ms, and frames arrive up to about 8 ms after their place on the smoothed clock: one eye frame in six ran out of frame to blend into and showed the newest as it was (run3, `late`), which is a step again. Now it's 0.2 to 0.3%.
+- Both eyes draw the same blend, so there's nothing between them to swim.
+
+How it was measured: the headset was in standby in every run, so the eyes ran at about 9 Hz and I couldn't get real 90 Hz numbers. `SM3DL_VR_MOTION_LOG` writes a row for every game frame (with the motion log on, the eyes take every published frame even in standby) and one for every eye frame; `tools/vr_motion_replay.py RUN_DIR` replays the eye loop at 90 Hz over the logged frames with the same rule, checks the rule against the eye frames the headset really drew, and writes the plots. Same inputs with the blend off and then on in one run (`SM3DL_VR_MOTION_FILE`: the blend is on only while that file exists): four standing jumps (`hold a 10;wait 40` four times), a run forward with two jumps (`hold cup 60;hold cup+a 15;hold cup 45;hold cup+a 15;hold cup 45`) that ends in the pit ahead, and the restart. A pass is no repeated eye frames while Mario moves with the blend on, a step unevenness near 1 unit against about 10 off, and no eye frame blending him across more than 400 units.
+
+| 1-1, Mario through four jumps and a run (90 Hz replay of the logged frames, `run6`) | Blend off | Blend on |
+|---|---|---|
+| Eye frames in motion that repeat the one before | 33% | 0% |
+| How unevenly Mario moves: each eye frame's step against its neighbours' mean | 9.7 units | 1.1 units |
+| How old the shown scene is, on average | 8.5 ms | 22.5 ms |
+
+`run5` gave the same picture (32% and 0%, 9.6 and 0.6 units, 8.5 and 20.6 ms). The plots are `motion-height.png` (the whole stretch, off above on) and `motion-jump-zoom.png` (one jump's rise, every eye frame) in each run.
+
+| What | Result | Evidence |
+|---|---|---|
+| The rule against the drawn eye frames | the 294 blended eye frames the headset drew in `run6` show Mario where the rule puts him to 0.001 units (p99); the two that differ are the log following a different part of Mario between the two frames, not the blend | `motion.csv` |
+| Latency | the blend shows the scene 12 to 14 ms later on average (the margin 3.5 to 5.4 ms of it) | `run5`, `run6` |
+| Snaps | the fall into the pit and the restart: the frames with no world draws between them leave nothing to pair, and Mario appears at the start without a frame in between. No eye frame blended Mario across more than 400 units. The per-draw snap fires 35 to 140 times per 10 s in 1-1 (`snapped=`) | `run4`, `run5` |
+| In-between dumps | both eyes mid-jump (blend 0.43), landing (0.67), running (0.61 and 0.22), standing after the restart (0.80), turned 30 degrees and leaning in: Mario, his shadow and the dust whole and the same in both eyes, the Goombas, the coins and the Cheep Cheep whole, no stretched triangles | `run4/dumps`, `crop_mario_jumps.png`, `crop_right_side.png` |
+| Logic and the command thread | 29.9 updates a second, 546 to 565 ms/s, the same with the blend off and on (29.3 to 29.5 in the 10 s with the restart, both ways) | `run4` |
+| Headset thread CPU | about 2.0 to 2.2 ms for each new frame (its bounds, world positions, upload and the 0.4 to 0.6 ms pairing) and about 1 ms to record the eyes; at 90 Hz with 60 frames a second that's about 3 ms on two eye frames in three and 1 ms on the third, against 11.1 | `run4`, `run6`, `ingest=` and `record=` |
+| GPU per eye at 1728 | `run4` standing 3.28 ms off, 3.17 on, running 2.58 off, 2.61 on; `run6` standing 2.98 and 2.98, running 2.54 and 2.78. Standby clocks, so pass times rather than 90 Hz figures; the blend costs between nothing and a quarter of a millisecond an eye while things move | `run4`, `run6` traces |
+
+What's left: real 90 Hz numbers need the headset worn. The blend is linear, so a jump's top is a little flatter than the game's curve between two frames, which at 60 frames a second is under a unit. HUD, sky and the theatre aren't blended, and the cached frozen actors (`SM3DL_VR_FROZEN=1`) aren't either.
 
 ### The floating HUD (2026-11-24)
 
@@ -598,6 +634,7 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | eye_size | 1728 | eye pixels, square (next launch) |
 | eye_rate | 0 | 0 draws every frame; 60 draws every other frame at 120 Hz |
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
+| motion_interp | 1 | 1 blends scene motion between game frames at the eyes' rate (Mario, enemies, the table's anchor), 12 to 14 ms behind; 0 shows each game frame as it comes. Added 2026-11-25 |
 | snap_angle | 30 | degrees per table snap turn |
 | move_relative | 1 | 1: the left stick moves Mario relative to where you stand (from your head toward the play area's centre, or your facing when you lean over the middle); 0: relative to the game camera, as on the 3DS. Added 2026-11-25 |
 | hud_mode | floating | floating: the course HUD in front of the play area; monitor: the whole top screen on a small monitor on its far side; off |
@@ -645,3 +682,4 @@ Seated, about 10 minutes in 1-1 (2026-11-25, the play area):
 8. Check the HUD (2026-11-25): it floats in front of the play area, above its far side from the seat, with coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Nothing in the level should ever cover it. Lean in over the play area and it should stay clear of Mario. Say whether the numbers read at a glance and whether it sits at a comfortable height and distance (`hud_range`, `hud_pitch` and `hud_scale` in `vr.ini`).
 9. Get a power-up into the reserve box, then press the right bumper: you should feel a tick and the item should drop. The slot should show just its rim and the item, no white disc, and the item's white parts (the mushroom's spots) should be whole.
 10. The theatre (2026-11-25): from the title and on the world map you should see the game's own picture on a big screen about 3 m ahead, with depth behind it, and a short fade through black whenever the view changes (title, menus, map, the course card, the course). Walk Mario around the map for a bit. Then play into 1-1 and on to the flagpole: the table should stay through the whole course, the goal and the time bonus included, and only go back to the screen on the map. Say whether the screen's size and distance feel right and whether the depth is comfortable (`cinema_width`, `cinema_distance`, `cinema_separation`; `cutscenes=immersive` turns the theatre off).
+11. Motion (2026-11-25): jump on the spot and run, and watch Mario, the Goombas and the coins. Motion should be even, with no stutter in a jump's rise and fall. Then set `motion_interp=0` in `vr.ini`, relaunch, do the same and say which is better and whether the blend's slight lag (12 to 14 ms) shows. Fall into a pit once: the restart should cut straight to Mario at the start with nothing sliding across.

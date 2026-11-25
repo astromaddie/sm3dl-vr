@@ -96,6 +96,8 @@ struct LiveDraw {
     float ndc[4] = {};              // HUD and overlay draws: their x and y extent in the target's NDC
     float bound[4] = {0, 0, 0, -1}; // WORLD draws of the frame's own vertices: a world-space sphere around
                                     // them (x, y, z, radius; radius < 0: none), for the play area's cull
+    uint64_t ident = 0;             // what it draws: its vertex and index buffers, shader, state and texture
+                                    // (the same model drawn again next frame has the same; instances share it)
 };
 
 struct Frame {
@@ -107,10 +109,20 @@ struct Frame {
     float clear[4] = {0, 0, 0, 1};
     uint32_t tw = 0, th = 0;
     int world = 0, sky = 0, hud = 0, cached = 0, skipped = 0, overlay = 0, backdrop = 0, shade = 0;
+    uint64_t pub = 0;     // its place among the published frames (1, 2, ...)
+    int64_t stamp = 0;    // when it was published (now_ns, the command thread)
     // the headset thread's: the uploaded vertices and the HUD picture
     SDL_GPUBuffer *vbuf = nullptr;
     uint32_t vbuf_bytes = 0;
     bool uploaded = false;
+    // the motion blend (the headset thread's): its world draws' vertices in world space, its
+    // publish time on a smoothed timeline, and for each draw the same draw in the frame before
+    // (prev, -1 none) with the matrix from that frame's captured clip space to this draw's
+    std::vector<float> wpos;
+    double smooth = 0;
+    uint64_t prev_pub = 0;
+    std::vector<int> prev;
+    std::vector<std::array<float, 16>> prev_m;
     ~Frame();
 };
 
@@ -144,6 +156,9 @@ uint64_t serial = 0;
 // shared with the headset thread
 std::mutex frame_lock;
 std::shared_ptr<Frame> latest;
+// every frame published since the headset last looked (the newest few): the motion blend needs
+// each pair of neighbours, also when the eyes run slower than the game (standby)
+std::deque<std::shared_ptr<Frame>> fresh;
 std::atomic<uint64_t> published{0}, top_frames{0};
 uint32_t lcd_top = 0, lcd_bottom = 0; // LCD addresses (display_transfer)
 
@@ -236,6 +251,18 @@ void vrl_note_key(const PipelineKey &k) {
     d.key = k;
     d.cull = cur_cull;
     d.kind = vrl::OTHER;
+    {
+        // which model this is, for the motion blend: where its vertices and indices come from, the
+        // shader and the pipeline (its texture comes in at the end of the draw)
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t x) { h = (h ^ x) * 1099511628211ull; };
+        for (uint32_t r : {uint32_t(ATTR_BASE), uint32_t(ATTR_LOADER), uint32_t(ATTR_LOADER + 1), uint32_t(ATTR_LOADER + 2),
+                           uint32_t(INDEX_BUFFER), uint32_t(VERTEX_COUNT), uint32_t(VERTEX_OFFSET), uint32_t(VS_ENTRY)})
+            mix(regs[r]);
+        const auto *kb = reinterpret_cast<const unsigned char *>(&k);
+        for (size_t i = 0; i < sizeof k; i++) mix(kb[i]);
+        d.ident = h;
+    }
     float p[16];
     if (vrc::projection_at(vs.f, p)) {
         // the walk this draw came from has its camera
@@ -281,6 +308,7 @@ void vrl_end_draw(bool pushed) {
     d.color = r.color;
     d.has_depth = r.depth != nullptr;
     for (int u = 0; u < 3; u++) d.tex[u] = r.tex[u], d.samp[u] = r.samp[u];
+    d.ident = (d.ident ^ uint64_t(reinterpret_cast<uintptr_t>(r.tex[0]))) * 1099511628211ull;
     d.fu = r.fu;
     std::memcpy(d.depth_map, r.depth_map, sizeof d.depth_map);
     d.stencil_ref = r.stencil_ref;
@@ -413,6 +441,7 @@ void vrl_cached(const DrawRec &r, const vrc::CDraw &c, Surface *color) {
     d.blend_const = r.blend_const;
     d.lut = c.lut;
     d.vbuf = c.vbuf;
+    d.ident = uint64_t(reinterpret_cast<uintptr_t>(c.vbuf));
     d.first = 0, d.count = uint32_t(c.raw.size());
     for (int i = 0; i < 16; i++) d.w[i] = c.unproject[i];
     if ((d.fu.flags[0] & 2) && !d.key.wdepth) {
@@ -504,9 +533,16 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
     f->tw = src->tw, f->th = src->th;
     std::memcpy(f->pau, vrl::walk_pau, sizeof f->pau);
     f->have_camera = vrl::walk_pau_ok;
+    f->pub = vrl::published.load() + 1;
+    f->stamp = now_ns();
     std::shared_ptr<vrl::Frame> shared(f.release());
     {
         std::lock_guard lk(vrl::frame_lock);
+        // the eyes keep up at 90 Hz and take one at a time; with the motion log (measuring, standby at
+        // about 10 Hz) they take every frame, so the log has them all
+        static const size_t keep = std::getenv("SM3DL_VR_MOTION_LOG") ? 12 : 3;
+        vrl::fresh.push_back(shared);
+        while (vrl::fresh.size() > keep) vrl::fresh.pop_front();
         vrl::latest = std::move(shared);
     }
     vrl::published++;
@@ -550,10 +586,12 @@ std::string pl_key(const PipelineKey &k, uint32_t cull) {
 }
 
 SDL_GPUGraphicsPipeline *build_eye_pipeline(const PipelineKey &k, uint32_t cull) {
-    SDL_GPUVertexBufferDescription vb{};
-    vb.slot = 0, vb.pitch = sizeof(GpuVertex), vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-    SDL_GPUVertexAttribute attrs[6];
+    // slot 1: the same vertex's position in the frame before (the motion blend)
+    SDL_GPUVertexBufferDescription vb[2] = {};
+    for (uint32_t i = 0; i < 2; i++) vb[i].slot = i, vb[i].pitch = sizeof(GpuVertex), vb[i].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    SDL_GPUVertexAttribute attrs[7];
     for (uint32_t i = 0; i < 6; i++) attrs[i] = {i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, i * 16};
+    attrs[6] = {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0};
     SDL_GPUColorTargetDescription color{};
     color.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     auto &b = color.blend_state;
@@ -565,10 +603,10 @@ SDL_GPUGraphicsPipeline *build_eye_pipeline(const PipelineKey &k, uint32_t cull)
     b.color_write_mask = k.color_mask;
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = vs_eye, info.fragment_shader = pica_fragment(k);
-    info.vertex_input_state.vertex_buffer_descriptions = &vb;
-    info.vertex_input_state.num_vertex_buffers = 1;
+    info.vertex_input_state.vertex_buffer_descriptions = vb;
+    info.vertex_input_state.num_vertex_buffers = 2;
     info.vertex_input_state.vertex_attributes = attrs;
-    info.vertex_input_state.num_vertex_attributes = 6;
+    info.vertex_input_state.num_vertex_attributes = 7;
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     if (cull == 1 || cull == 2) {
@@ -633,6 +671,13 @@ SDL_GPUGraphicsPipeline *eye_pipeline(const PipelineKey &k, uint32_t cull) {
 }
 
 std::shared_ptr<Frame> eye_frame;     // the frame this eye frame draws
+// the motion blend: the frame before eye_frame, and how much of it each matched draw shows (0 none)
+std::shared_ptr<Frame> eye_prev;
+float eye_blend = 0;
+double eye_t = 1; // where between the two the shown time is (1: the newer)
+double eye_at = 0; // the shown time (ns, the smoothed timeline)
+std::atomic<bool> motion_on{true};
+std::deque<std::shared_ptr<Frame>> hist; // the newest few frames, oldest first
 std::vector<SDL_GPUGraphicsPipeline *> eye_pipes, hud_pipes;
 // the blended world draws that don't write depth (the grass rims along every ledge, the tree's
 // foliage), again with no colour and a depth write, for the fade: where one hangs over the sky,
@@ -668,7 +713,133 @@ const double hud_rot_m[4][16] = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
                                  {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
 struct EyeStats {
     uint64_t drawn = 0, waiting = 0, frames = 0, new_frames = 0, upload_bytes = 0, culled = 0, faded = 0, rims = 0;
+    // the motion blend: world draws matched to the frame before, left unmatched, matched but moved
+    // too far (snapped); eye frames that wanted a newer frame than there was (late) or an older
+    // one (early); the matching's time; the shown scene's age and the newest frame's (ms, summed)
+    uint64_t matched = 0, unmatched = 0, snapped = 0, late = 0, early = 0, blended = 0, timed = 0;
+    double match_ms = 0, age_ms = 0, newest_age_ms = 0, ingest_ms = 0, margin_ms = 0;
 } stats;
+
+// ---- the motion blend ----
+// SM3DL_VR_MOTION_LOG=<csv> (measuring): one row per eye frame and one per new frame, with the draw
+// nearest the camera's target (Mario) as the eyes show it: the mean of its vertices in world space
+FILE *motion_csv = [] {
+    const char *e = std::getenv("SM3DL_VR_MOTION_LOG");
+    FILE *f = e ? std::fopen(e, "w") : nullptr;
+    if (f) std::fprintf(f, "kind,now_ns,pub,prev_pub,newest_pub,stamp_ns,smooth_ns,blend,ident,count,x,y,z,bx,by,bz,ax,ay,az,tx,ty,tz,at_ns,margin_ms,match\n");
+    return f;
+}();
+// The game draws 30 (or 60) frames a second and the eyes 90. Each eye frame shows the scene at
+// one display time a little over a game frame behind now, between the two frames around it: every
+// world draw of the newer frame that has the same draw in the frame before (the same model, the
+// same number of vertices, the nearest of its instances) blends its vertices between the two in
+// world space. Anything new, gone or changed shows the newer frame as it is. A draw that moved
+// further than a game frame's worth (a respawn, a pipe, a cut) snaps instead of smearing.
+constexpr double MOTION_JUMP = 400;   // game units: the most a vertex may move between two frames
+constexpr double MOTION_BEND = 200;   // and the most it may move apart from the draw as a whole
+// How far past one game frame the shown time stays behind now (ns): a frame comes in a few ms
+// after its place on the smoothed timeline, by as much as the command thread's load moves it. The
+// margin follows the latest arrivals seen (each eye frame, how long the newest frame has been due),
+// falls back 1 ms a second, and stays between 2 and 12 ms. Too small and the eyes run out of frame
+// to blend into and stall, which steps like no blend at all.
+double motion_margin = 6e6, motion_due_peak = 5e6;
+int64_t motion_due_at = 0;
+double motion_period = 0;             // the smoothed time between game frames, ns
+
+// the newer frame's draws against the older's: f.prev and f.prev_m
+void motion_match(Frame &f, const Frame &a) {
+    const int64_t t0 = now_ns();
+    f.prev.assign(f.draws.size(), -1);
+    f.prev_m.assign(f.draws.size(), {});
+    f.prev_pub = a.pub;
+    auto usable = [](const LiveDraw &d, const Frame &fr) {
+        return d.kind == WORLD && !d.vbuf && d.count && d.bound[3] >= 0 && size_t(d.first + d.count) * 3 <= fr.wpos.size();
+    };
+    std::unordered_multimap<uint64_t, int> by_ident;
+    for (size_t j = 0; j < a.draws.size(); j++)
+        if (usable(a.draws[j], a)) by_ident.emplace(a.draws[j].ident, int(j));
+    // Instances of one model (the coins, the Goombas) pair up closest first over all of them, so
+    // one that leaves or arrives can't pull a neighbour onto its place for a frame
+    struct Pair {
+        double dd;
+        int i, j;
+    };
+    std::vector<Pair> pairs;
+    for (size_t i = 0; i < f.draws.size(); i++) {
+        const LiveDraw &d = f.draws[i];
+        if (!usable(d, f)) continue;
+        auto range = by_ident.equal_range(d.ident);
+        for (auto it = range.first; it != range.second; ++it) {
+            const LiveDraw &c = a.draws[size_t(it->second)];
+            if (c.count != d.count) continue;
+            const double dx = c.bound[0] - d.bound[0], dy = c.bound[1] - d.bound[1], dz = c.bound[2] - d.bound[2];
+            pairs.push_back({dx * dx + dy * dy + dz * dz, int(i), it->second});
+        }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair &x, const Pair &y) { return x.dd < y.dd; });
+    std::vector<int> best_of(f.draws.size(), -1);
+    std::vector<char> used(a.draws.size(), 0);
+    for (const Pair &pr : pairs)
+        if (best_of[size_t(pr.i)] < 0 && !used[size_t(pr.j)]) best_of[size_t(pr.i)] = pr.j, used[size_t(pr.j)] = 1;
+    const double scale = motion_period > 0 ? std::clamp(double(f.stamp - a.stamp) / motion_period, 0.5, 2.0) : 1.0;
+    const double jump = MOTION_JUMP * scale, bend = MOTION_BEND * scale;
+    for (size_t i = 0; i < f.draws.size(); i++) {
+        const LiveDraw &d = f.draws[i];
+        if (!usable(d, f)) continue;
+        const int best = best_of[i];
+        if (best < 0) {
+            stats.unmatched++;
+            continue;
+        }
+        const LiveDraw &c = a.draws[size_t(best)];
+        // every vertex: how far it moved, and how far apart from the draw's own move
+        const float *p = f.wpos.data() + size_t(d.first) * 3, *q = a.wpos.data() + size_t(c.first) * 3;
+        double mx = 0, my = 0, mz = 0;
+        for (uint32_t k = 0; k < d.count; k++)
+            mx += p[k * 3] - q[k * 3], my += p[k * 3 + 1] - q[k * 3 + 1], mz += p[k * 3 + 2] - q[k * 3 + 2];
+        mx /= d.count, my /= d.count, mz /= d.count;
+        double far = 0, apart = 0;
+        for (uint32_t k = 0; k < d.count; k++) {
+            const double x = p[k * 3] - q[k * 3], y = p[k * 3 + 1] - q[k * 3 + 1], z = p[k * 3 + 2] - q[k * 3 + 2];
+            far = std::max(far, x * x + y * y + z * z);
+            apart = std::max(apart, (x - mx) * (x - mx) + (y - my) * (y - my) + (z - mz) * (z - mz));
+        }
+        // a NaN fails these too
+        if (!(far <= jump * jump) || !(apart <= bend * bend)) {
+            stats.snapped++;
+            continue;
+        }
+        double inv[16], m[16];
+        if (!mat4_inv(d.w, inv)) continue;
+        mat4_mul(inv, c.w, m);
+        f.prev[i] = best;
+        for (int k = 0; k < 16; k++) f.prev_m[i][size_t(k)] = float(m[k]);
+        stats.matched++;
+    }
+    stats.match_ms += (now_ns() - t0) / 1e6;
+}
+
+// the motion log's rows: one for each eye frame, one for each new frame
+void motion_log(const Frame &f, const VrLiveInfo &info);
+void motion_log_frame(const Frame &f, const Frame *a);
+
+// a new frame on the smoothed timeline: publish times jitter with the command thread's load, the
+// game's frames much less, so the eyes pace by a steady clock that follows the publish times slowly
+void motion_place(Frame &f, const Frame *a) {
+    if (!a || f.pub != a->pub + 1 || f.stamp - a->stamp > 200000000 || f.stamp <= a->stamp) {
+        f.smooth = double(f.stamp);
+        return;
+    }
+    const double gap = double(f.stamp - a->stamp);
+    if (motion_period <= 0 || gap > 1.6 * motion_period || gap < 0.4 * motion_period) motion_period = gap;
+    const double pred = a->smooth + motion_period, e = double(f.stamp) - pred;
+    if (std::fabs(e) > 0.5 * motion_period) {
+        f.smooth = double(f.stamp); // a hitch: the clock starts again here
+        return;
+    }
+    f.smooth = pred + 0.1 * e;
+    motion_period = std::clamp(motion_period + 0.02 * e, 4e6, 70e6);
+}
 
 void init_headset() {
     static bool done = false;
@@ -793,7 +964,13 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
     SDL_SetGPUViewport(pass, &vp);
     SDL_SetGPUScissor(pass, &sc);
     SDL_GPUGraphicsPipeline *bound = nullptr;
-    SDL_GPUBuffer *bound_vb = nullptr;
+    SDL_GPUBuffer *bound_vb = nullptr, *bound_pb = nullptr;
+    uint32_t bound_off = 0, bound_poff = 0;
+    // the motion blend: only the eye's own and rims' passes of the frame the eyes draw
+    const Frame *pf = set != 1 && !theatre && eye_prev && eye_blend > 0 && &f == eye_frame.get() &&
+                              f.prev.size() == f.draws.size() && f.prev_pub == eye_prev->pub
+                          ? eye_prev.get()
+                          : nullptr;
     for (size_t i = 0; i < f.draws.size(); i++) {
         const LiveDraw &d = f.draws[i];
         if (!((kind_mask >> d.kind) & 1)) continue;
@@ -813,10 +990,17 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         SDL_GPUBuffer *vb = d.vbuf ? d.vbuf : f.vbuf;
         if (!vb) continue;
         if (p != bound) SDL_BindGPUGraphicsPipeline(pass, p), bound = p;
-        if (vb != bound_vb) {
-            SDL_GPUBufferBinding b{vb, 0};
-            SDL_BindGPUVertexBuffers(pass, 0, &b, 1);
-            bound_vb = vb;
+        // a matched draw reads both frames from its own first vertex (the offsets in the
+        // bindings); every other draw gets its own buffer twice and no blend
+        const LiveDraw *pd = pf && f.prev[i] >= 0 ? &pf->draws[size_t(f.prev[i])] : nullptr;
+        SDL_GPUBuffer *pb = pd ? (pd->vbuf ? pd->vbuf : pf->vbuf) : vb;
+        if (!pb) pd = nullptr, pb = vb;
+        const uint32_t off = pd ? d.first * uint32_t(sizeof(GpuVertex)) : 0;
+        const uint32_t poff = pd ? pd->first * uint32_t(sizeof(GpuVertex)) : 0;
+        if (vb != bound_vb || pb != bound_pb || off != bound_off || poff != bound_poff) {
+            SDL_GPUBufferBinding b[2] = {{vb, off}, {pb, poff}};
+            SDL_BindGPUVertexBuffers(pass, 0, b, 2);
+            bound_vb = vb, bound_pb = pb, bound_off = off, bound_poff = poff;
         }
         SDL_SetGPUStencilReference(pass, d.stencil_ref);
         SDL_SetGPUBlendConstants(pass, d.blend_const);
@@ -834,8 +1018,13 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
             float box[16];
             float floor_plane[4];
             float ceiling_plane[4];
+            float prev_m[16];
         } u{};
         std::memcpy(u.depth, d.depth_map, sizeof u.depth);
+        if (pd) {
+            std::memcpy(u.prev_m, f.prev_m[i].data(), sizeof u.prev_m);
+            u.opts[1] = eye_blend;
+        }
         // a shadow volume (stencil, no colour) isn't cut by the play area's planes: a cut leaves it
         // open and marks the wrong pixels. Whole draws past the area are still culled above.
         const bool volume = d.kind == WORLD && d.key.stencil && !d.key.color_mask;
@@ -888,7 +1077,7 @@ void draw_list(SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd, const Frame &
         u.opts[0] = d.fog ? 1.0f : 0.0f;
         SDL_PushGPUVertexUniformData(cmd, 0, &u, sizeof u);
         SDL_PushGPUFragmentUniformData(cmd, 0, &d.fu, sizeof d.fu);
-        SDL_DrawGPUPrimitives(pass, d.count, 1, d.vbuf ? d.first : d.first, 0);
+        SDL_DrawGPUPrimitives(pass, d.count, 1, pd ? 0 : d.first, 0);
         if (rims) stats.rims++;
         else stats.drawn++;
     }
@@ -921,17 +1110,28 @@ SDL_GPUTexture *vr_live_make_target(uint32_t w, uint32_t h, bool depth) {
 // once per eye frame, on the headset thread: take the newest frame, upload what's new
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     VrLiveInfo info;
+    std::deque<std::shared_ptr<vrl::Frame>> incoming;
     {
         std::lock_guard lk(vrl::frame_lock);
         vrl::eye_frame = vrl::latest;
+        incoming.swap(vrl::fresh);
     }
     info.published = vrl::published.load();
     info.top_frames = vrl::top_frames.load();
     vrl::stats.frames++;
-    if (!vrl::eye_frame) return info;
-    vrl::Frame &f = *vrl::eye_frame;
-    if (!f.uploaded) {
+    if (!vrl::eye_frame) {
+        vrl::hist.clear(), vrl::eye_prev.reset();
+        return info;
+    }
+    vrl::Frame &nf = *vrl::eye_frame;
+    if (incoming.empty() || incoming.back() != vrl::eye_frame) incoming.push_back(vrl::eye_frame);
+    // each new frame in order: its bounds, its world-space vertices, its upload, its match
+    for (const std::shared_ptr<vrl::Frame> &sp : incoming) {
+        vrl::Frame &f = *sp;
+        if (f.uploaded) continue;
         f.uploaded = true;
+        const int64_t ingest_t0 = now_ns();
+        f.wpos.assign(f.verts.size() * 3, 0.0f);
         vrl::stats.new_frames++;
         // each world draw's world-space bounds, for the play area's cull (every vertex goes back
         // through W exactly, whatever its clip w: the raw vertices are P MV v)
@@ -952,6 +1152,7 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
                 for (int k = 0; k < 3; k++) {
                     const float v = (m[k * 4] * q[0] + m[k * 4 + 1] * q[1] + m[k * 4 + 2] * q[2] + m[k * 4 + 3] * q[3]) * iw;
                     lo[k] = std::min(lo[k], v), hi[k] = std::max(hi[k], v);
+                    f.wpos[size_t(i) * 3 + size_t(k)] = v;
                 }
             }
             if (!ok) continue;
@@ -1001,7 +1202,58 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
             }
             vrl::give_verts(f.verts);
         }
+        // the motion blend: onto the timeline, and matched against the frame before
+        const vrl::Frame *a = vrl::hist.empty() ? nullptr : vrl::hist.back().get();
+        if (a == &f) a = nullptr;
+        vrl::motion_place(f, a);
+        if (a && a->pub + 1 == f.pub && a->uploaded) vrl::motion_match(f, *a);
+        if (vrl::hist.empty() || vrl::hist.back() != sp) vrl::hist.push_back(sp);
+        while (vrl::hist.size() > 3) vrl::hist.pop_front();
+        vrl::stats.ingest_ms += (now_ns() - ingest_t0) / 1e6;
+        vrl::motion_log_frame(f, a);
     }
+    // which two frames this eye frame shows, and where between them: the display time a game
+    // frame and a margin behind now. Both eyes draw the same.
+    {
+        const int64_t now = now_ns();
+        vrl::eye_prev.reset();
+        vrl::eye_blend = 0;
+        vrl::stats.newest_age_ms += (now - nf.stamp) / 1e6;
+        const auto &h = vrl::hist;
+        if (vrl::motion_on.load(std::memory_order_relaxed) && h.size() >= 2 && h.back() == vrl::eye_frame &&
+            vrl::motion_period > 0) {
+            // the margin: how long the newest frame's successor has been due, at its latest lately
+            const double due = double(now) - h.back()->smooth - vrl::motion_period;
+            const double dt = vrl::motion_due_at ? double(now - vrl::motion_due_at) : 0.0;
+            vrl::motion_due_at = now;
+            vrl::motion_due_peak = std::max(0.0, vrl::motion_due_peak - 1e-3 * std::clamp(dt, 0.0, 1e9));
+            if (due < 0.75 * vrl::motion_period) vrl::motion_due_peak = std::max(vrl::motion_due_peak, due);
+            vrl::motion_margin = std::clamp(vrl::motion_due_peak + 1e6, 2e6, 12e6);
+            vrl::stats.margin_ms += vrl::motion_margin / 1e6, vrl::stats.timed++;
+            const double at = double(now) - vrl::motion_period - vrl::motion_margin;
+            vrl::eye_at = at;
+            size_t b = h.size() - 1;
+            while (b > 1 && h[b - 1]->smooth >= at) b--;
+            const vrl::Frame &A = *h[b - 1], &B = *h[b];
+            double t = B.smooth > A.smooth ? (at - A.smooth) / (B.smooth - A.smooth) : 1.0;
+            if (t > 1) vrl::stats.late++;
+            if (t < 0) vrl::stats.early++;
+            t = std::clamp(t, 0.0, 1.0);
+            vrl::eye_frame = h[b];
+            vrl::eye_t = t;
+            if (B.prev_pub == A.pub && A.pub + 1 == B.pub && t < 1) {
+                vrl::eye_prev = h[b - 1];
+                vrl::eye_blend = float(1 - t);
+                vrl::stats.blended++;
+            }
+            vrl::stats.age_ms += (double(now) - (double(A.stamp) + t * double(B.stamp - A.stamp))) / 1e6;
+        } else {
+            vrl::eye_t = 1;
+            vrl::eye_at = nf.smooth;
+            vrl::stats.age_ms += (now - nf.stamp) / 1e6;
+        }
+    }
+    vrl::Frame &f = *vrl::eye_frame;
     // pipelines, once per eye frame (both eyes use the same)
     const bool hud_on = vrl::hud_on.load(std::memory_order_relaxed);
     const bool theatre_on = vrl::theatre_on.load(std::memory_order_relaxed);
@@ -1125,6 +1377,16 @@ VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd) {
     info.backdrop = f.backdrop;
     info.have_camera = f.have_camera;
     std::memcpy(info.pau, f.pau, sizeof info.pau);
+    if (vrl::eye_prev && vrl::eye_prev->have_camera) {
+        // the camera between the two as well (the table's anchor and heading), unless it cut
+        const float *a = vrl::eye_prev->pau, *b = f.pau;
+        const double jt = std::sqrt(double((b[3] - a[3]) * (b[3] - a[3]) + (b[4] - a[4]) * (b[4] - a[4]) + (b[5] - a[5]) * (b[5] - a[5])));
+        const double jp = std::sqrt(double((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2])));
+        if (jt < vrl::MOTION_JUMP && jp < 4 * vrl::MOTION_JUMP)
+            for (int k = 0; k < 9; k++) info.pau[k] = b[k] + (a[k] - b[k]) * vrl::eye_blend;
+    }
+    info.motion = vrl::eye_prev ? vrl::eye_blend : 0;
+    vrl::motion_log(f, info);
     std::memcpy(info.clear, f.clear, sizeof info.clear);
     info.hud_tex = hud_on ? vrl::hud_tex : nullptr;
     info.hud_w = vrl::hud_w, info.hud_h = vrl::hud_h;
@@ -1285,7 +1547,21 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
     vrl::stats.faded++;
 }
 
-void vr_live_end() { vrl::eye_frame.reset(); }
+void vr_live_end() { vrl::eye_frame.reset(), vrl::eye_prev.reset(); }
+
+// SM3DL_VR_MOTION_FILE=<path> (measuring only): the blend is on only while the file exists
+void vr_live_motion(bool on) {
+    static const char *file = std::getenv("SM3DL_VR_MOTION_FILE");
+    static int n = 0;
+    static bool there = true;
+    if (file && n++ % 45 == 0) {
+        std::error_code ec;
+        there = std::filesystem::exists(file, ec);
+    }
+    const bool want = on && (!file || there);
+    if (want != vrl::motion_on.load(std::memory_order_relaxed)) LOG("vr: motion blend %s", want ? "on" : "off");
+    vrl::motion_on = want;
+}
 
 void vr_live_theatre_on(bool on) { vrl::theatre_on = on; }
 
@@ -1448,14 +1724,92 @@ SDL_GPUTexture *vr_live_lcd(bool top, int *w, int *h) {
 }
 
 std::string vr_live_stats() {
-    char s[256];
+    char s[640];
+    const auto &st = vrl::stats;
+    const double frames = double(std::max<uint64_t>(1, st.frames)), news = double(std::max<uint64_t>(1, st.new_frames));
     std::snprintf(s, sizeof s,
-                  "eye_draws=%llu culled=%llu faded=%llu rims=%llu waiting=%llu new_frames=%llu upload=%.1fMB pipelines=%llu (%.0f ms each)",
-                  (unsigned long long)vrl::stats.drawn, (unsigned long long)vrl::stats.culled,
-                  (unsigned long long)vrl::stats.faded, (unsigned long long)vrl::stats.rims,
-                  (unsigned long long)vrl::stats.waiting,
-                  (unsigned long long)vrl::stats.new_frames, vrl::stats.upload_bytes / 1e6,
-                  (unsigned long long)vrl::pl_built.load(), vrl::pl_built ? vrl::pl_build_ms / double(vrl::pl_built) : 0.0);
+                  "eye_draws=%llu culled=%llu faded=%llu rims=%llu waiting=%llu new_frames=%llu upload=%.1fMB pipelines=%llu (%.0f ms each) "
+                  "motion=%s blended=%llu matched=%llu unmatched=%llu snapped=%llu late=%llu early=%llu match=%.2fms "
+                  "age=%.1fms newest_age=%.1fms period=%.2fms margin=%.1fms ingest=%.2fms",
+                  (unsigned long long)st.drawn, (unsigned long long)st.culled,
+                  (unsigned long long)st.faded, (unsigned long long)st.rims,
+                  (unsigned long long)st.waiting,
+                  (unsigned long long)st.new_frames, st.upload_bytes / 1e6,
+                  (unsigned long long)vrl::pl_built.load(), vrl::pl_built ? vrl::pl_build_ms / double(vrl::pl_built) : 0.0,
+                  vrl::motion_on ? "on" : "off", (unsigned long long)st.blended, (unsigned long long)st.matched,
+                  (unsigned long long)st.unmatched, (unsigned long long)st.snapped, (unsigned long long)st.late,
+                  (unsigned long long)st.early, st.match_ms / news, st.age_ms / frames, st.newest_age_ms / frames,
+                  vrl::motion_period / 1e6, st.margin_ms / double(std::max<uint64_t>(1, st.timed)), st.ingest_ms / news);
     vrl::stats = {};
     return s;
 }
+
+namespace vrl {
+// SM3DL_VR_MOTION_LOG: the draw nearest the camera's target, Mario-sized
+void motion_mean(const Frame &fr, const LiveDraw &d, double out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (size_t(d.first + d.count) * 3 > fr.wpos.size() || !d.count) return;
+    for (uint32_t k = 0; k < d.count; k++)
+        for (int c = 0; c < 3; c++) out[c] += fr.wpos[size_t(d.first + k) * 3 + size_t(c)];
+    for (int c = 0; c < 3; c++) out[c] /= d.count;
+}
+
+int motion_pick(const Frame &fr) {
+    int best = -1;
+    double bd = 1e300;
+    for (size_t i = 0; i < fr.draws.size(); i++) {
+        const LiveDraw &d = fr.draws[i];
+        if (d.kind != WORLD || d.vbuf || d.bound[3] < 0 || d.bound[3] > 150 || d.count < 300 || !d.key.color_mask) continue;
+        const double dx = d.bound[0] - fr.pau[3], dy = d.bound[1] - fr.pau[4], dz = d.bound[2] - fr.pau[5];
+        const double dd = dx * dx + dy * dy + dz * dz;
+        if (dd < bd) bd = dd, best = int(i);
+    }
+    return best;
+}
+
+// every new frame as it comes in (the eyes may take several at once in standby), with the same
+// draw in the frame before as the blend matched it (a, the same as b when unmatched)
+void motion_log_frame(const Frame &f, const Frame *a) {
+    if (!motion_csv) return;
+    const int i = motion_pick(f);
+    double b[3] = {}, p[3] = {};
+    if (i >= 0) motion_mean(f, f.draws[size_t(i)], b);
+    std::memcpy(p, b, sizeof p);
+    if (i >= 0 && a && f.prev.size() == f.draws.size() && f.prev[size_t(i)] >= 0 && f.prev_pub == a->pub)
+        motion_mean(*a, a->draws[size_t(f.prev[size_t(i)])], p);
+    std::fprintf(motion_csv, "frame,%lld,%llu,%llu,%llu,%lld,%.0f,0,%016llx,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,0,0,%d\n",
+                 (long long)now_ns(), (unsigned long long)f.pub, (unsigned long long)f.prev_pub, (unsigned long long)f.pub,
+                 (long long)f.stamp, f.smooth, (unsigned long long)(i >= 0 ? f.draws[size_t(i)].ident : 0),
+                 i >= 0 ? f.draws[size_t(i)].count : 0, b[0], b[1], b[2], b[0], b[1], b[2], p[0], p[1], p[2], double(f.pau[3]), double(f.pau[4]),
+                 double(f.pau[5]), i >= 0 && f.prev.size() == f.draws.size() ? f.prev[size_t(i)] : -2);
+}
+
+// each eye frame: what it shows of that draw, and the shown time
+void motion_log(const Frame &f, const VrLiveInfo &info) {
+    if (!motion_csv) return;
+    const int64_t now = now_ns();
+    const Frame *newest = hist.empty() ? &f : hist.back().get();
+    const int i = motion_pick(f);
+    double b[3] = {}, a[3] = {}, shown[3] = {};
+    uint64_t ident = 0;
+    uint32_t count = 0;
+    if (i >= 0) {
+        const LiveDraw &d = f.draws[size_t(i)];
+        ident = d.ident, count = d.count;
+        motion_mean(f, d, b);
+        std::memcpy(a, b, sizeof a);
+        if (eye_prev && f.prev.size() == f.draws.size() && f.prev[size_t(i)] >= 0)
+            motion_mean(*eye_prev, eye_prev->draws[size_t(f.prev[size_t(i)])], a);
+        const double s = eye_prev ? eye_blend : 0;
+        for (int c = 0; c < 3; c++) shown[c] = b[c] + (a[c] - b[c]) * s;
+    }
+    std::fprintf(motion_csv,
+                 "eye,%lld,%llu,%llu,%llu,%lld,%.0f,%.4f,%016llx,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.3f,%d\n",
+                 (long long)now, (unsigned long long)f.pub, (unsigned long long)(eye_prev ? eye_prev->pub : 0),
+                 (unsigned long long)newest->pub, (long long)f.stamp, f.smooth, double(info.motion), (unsigned long long)ident, count,
+                 shown[0], shown[1], shown[2], b[0], b[1], b[2], a[0], a[1], a[2], double(info.pau[3]), double(info.pau[4]),
+                 double(info.pau[5]), eye_at, motion_margin / 1e6, i >= 0 && f.prev.size() == f.draws.size() ? f.prev[size_t(i)] : -2);
+    static int n = 0;
+    if (++n % 90 == 0) std::fflush(motion_csv);
+}
+} // namespace vrl
