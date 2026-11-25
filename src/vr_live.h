@@ -37,7 +37,7 @@ struct VrPanel {
     float uv[4] = {0, 0, 1, 1};
     float min_alpha = 1;   // at least this opaque (a dark backing behind a HUD)
     bool premultiplied = true;
-    bool solid = false;    // a flat colour instead of a texture (the table's base)
+    bool solid = false;    // a flat colour instead of a texture
     bool mip = false;      // sample with mipmaps (the HUD atlas)
     float color[4] = {};
 };
@@ -55,11 +55,19 @@ void vr_live_hud(bool strip, bool atlas);
 VrLiveInfo vr_live_begin(SDL_GPUCommandBuffer *cmd);
 // one eye. world and sky are row-major 4x4 doubles: world space to eye clip (null: no table), and
 // camera-centred directions to eye clip
-// edges (24 doubles, or null): the table's four side planes, its floor and its ceiling as
-// world-space rows, inside >= 0. Course eyes start with the sky fill (vr_live_sky_fill). overlay_only draws just the left-out overlay draws (diagnostic dumps).
+// The play area's limits (null: none). Course eyes start with the sky fill (vr_live_sky_fill).
+// overlay_only draws just the left-out overlay draws (diagnostic dumps).
+struct VrArea {
+    double planes[24] = {};  // six world-space planes, inside >= 0: a hexagon just outside the fade's outer radius
+    double table[16] = {};   // world to the play space (row-major)
+    float unproject[16] = {}; // this eye's clip (PICA depth) to the play space, for the fade pass
+    float centre[3] = {};    // the play area's centre in the play space (y: the table top)
+    float radius = 0, fade = 0.2f, below = 0, above = 0; // metres: full draw out to radius, gone by radius + fade
+    bool fade_on = true;     // false: only cut at the hexagon (diagnostics)
+};
 void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
                  const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels,
-                 const double *edges = nullptr, bool overlay_only = false);
+                 const VrArea *area = nullptr, bool overlay_only = false);
 // diagnostics: logs each draw of the newest frame
 void vr_live_describe();
 // once per eye frame in a course: ease the sky fill toward the top screen's top row

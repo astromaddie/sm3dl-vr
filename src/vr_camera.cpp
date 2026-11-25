@@ -23,22 +23,26 @@
 //   active camera that wasn't seen before (entering a course). While it runs, the HID timer stops writing
 //   the pad ring and the pad gets exactly one sample just before each logic tick.
 //   SM3DL_VR_CAPTURE_AT=<tick>,... starts a VR capture just before each of these script ticks.
+// The play area wakes its actors. The actor clipping judge's range tests, 0x33013c (view frustum
+//   widened by the actor's radius, with the far distance in s2, -1 for none; r0 the judge, r1 the
+//   actor's position) and 0x330134 (the same with the judge's own far distance at judge+0x58),
+//   called from the group and single-actor judges at 0x3313c4 and 0x331464, also answer "in range"
+//   for an actor within a cylinder around the game camera's target: the play area's outer fade
+//   radius in game units plus a margin for the table anchor's lag (xr_wake_units, vr_xr.cpp), and
+//   6,000 units up or down. So everything the table draws is awake and moves, and actors past it
+//   are clipped as the game does it. It runs in the logic tick, from the real camera, so it changes
+//   logic on purpose: enemies wake earlier. SM3DL_VR_WAKE=0 turns it off, =<units> sets the radius.
 // SM3DL_VR_CLIP=log|off
-//   Probe the actor clipping judge's range tests: 0x33013c (view frustum widened by the actor's
-//   radius, with the far distance in s2, -1 for none) and 0x330134 (the same with the judge's own
-//   far distance at judge+0x58), called from the group and single-actor judges at 0x3313c4 and
-//   0x331464. "log" counts their calls and results per logic tick and where they ran, and logs the
-//   judge's camera (judge+0x24 position, +0x18 forward, +0x58 far distance) against the real
-//   camera every 300 ticks. "off" also answers "in range"
-//   to every call, so nothing is clipped. That changes game logic (clipped actors don't move); it's
-//   for measuring what clipping hides, never for play.
-// SM3DL_VR_FROZEN=0|live|check|log|live,log
-//   0 turns off the frozen-draw rule, which is on by default in VR builds. By default a frozen
-//   actor is drawn by the game for its first frames and then from a cache of one of them (see
-//   f_0032fcec below and src/vr_replay_gpu.inc), so it costs no vertex shading while it stays
-//   frozen. live keeps the game drawing it every frame instead. check builds the caches but keeps
-//   drawing frozen actors live, and measures how far the live draws are from the cached ones. log
-//   also logs each actor it keeps
+//   Probe the range tests: "log" counts their calls and results per logic tick and where they ran,
+//   and logs the judge's camera (judge+0x24 position, +0x18 forward, +0x58 far distance) against
+//   the real camera every 300 ticks, with how many the play area woke. "off" also answers "in
+//   range" to every call, so nothing is clipped (measuring only).
+// SM3DL_VR_FROZEN=1|live|check|log|live,log
+//   The frozen-draw rule, off by default since the play area wakes what it draws (2026-11-25). On,
+//   a clipped actor stays drawn, frozen, by the game for its first frames and then from a cache
+//   of one of them (see f_0032fcec below and src/vr_replay_gpu.inc). live keeps the game drawing
+//   it every frame instead. check builds the caches but keeps drawing frozen actors live, and
+//   measures how far the live draws are from the cached ones. log also logs each actor it keeps
 //   drawn, once: its name, class (vtable) and the start of the actor and its draw info.
 //   When the clipping judge clips an actor, startClipped (0x2795c0) asks for the actor to leave
 //   both the scene (movement and animation, 0x252b04) and the draw (0x250f94). The rule drops only
@@ -97,6 +101,7 @@ void vr_hid_pump(); // hid.cpp (VR builds): one pad sample now, from vr_hid_scri
 namespace sm3dl_vr {
 void xr_hold_game(); // src/vr_xr.cpp: returns once the game may run (the headset isn't in standby)
 int xr_game_frames(); // src/vr_xr.cpp: 30 or 60 guest frames drawn a second while the headset is on
+float xr_wake_units(); // src/vr_xr.cpp: the play area's wake radius around the camera's target, game units
 }
 
 static std::string actor_name(uint32_t actor);
@@ -129,14 +134,17 @@ struct Wide {
 struct Clip {
     int mode = 0; // 0 none, 1 log, 2 off
     uint32_t judge = 0;
-    uint32_t in_logic = 0, out_logic = 0, in_render = 0, out_render = 0;
+    uint32_t in_logic = 0, out_logic = 0, in_render = 0, out_render = 0, woken = 0;
+    bool wake = true;     // the play area's cylinder
+    float wake_units = 0; // its radius from SM3DL_VR_WAKE (0: the settings')
+    uint64_t woken_total = 0;
 } clip;
 
 // the frozen-draw rule: actors whose draw disconnect was dropped, so their endClipped reconnect
 // must be dropped too. With the cache on, each one's draw object (its models' drawer, actor+0x18
 // then +0x18) is looked up when the game draws it.
 struct Frozen {
-    bool on = true, log = false, cache = true, check = false;
+    bool on = false, log = false, cache = true, check = false;
     std::vector<uint32_t> kept, seen;
     struct Kept {
         uint32_t actor, froze, next_check; // the walks it froze in and gets drawn live again for a check
@@ -234,6 +242,13 @@ void init() {
         clip.mode = std::strcmp(e, "off") == 0 ? 2 : 1;
         LOG("vr: clipping probe %s", clip.mode == 2 ? "off (nothing clipped; logic changes)" : "log");
     }
+    if (const char *e = std::getenv("SM3DL_VR_WAKE")) {
+        clip.wake = std::strcmp(e, "0") != 0;
+        clip.wake_units = std::strtof(e, nullptr);
+        if (clip.wake_units < 100) clip.wake_units = 0;
+    }
+    LOG("vr: the play area wakes its actors: %s", !clip.wake ? "off (the game's own clipping)"
+        : clip.wake_units > 0 ? "on, radius from SM3DL_VR_WAKE" : "on, out to the fade and a margin");
     if (const char *e = std::getenv("SM3DL_VR_FROZEN")) {
         std::string v = e;
         frozen.on = v != "0", frozen.log = v.find("log") != std::string::npos, frozen.cache = v.find("live") == std::string::npos;
@@ -425,12 +440,15 @@ void clip_tick() {
     if (tick % 300 == 0 && clip.judge) {
         uint32_t j = clip.judge, cam = rd(ACTIVE);
         LOG("vr: clip tick %u judge %08x pos %.1f %.1f %.1f fwd %.3f %.3f %.3f far %.0f | real camera %.1f %.1f %.1f | "
-            "last tick: logic %u in %u out, render %u in %u out",
+            "last tick: logic %u in %u out, render %u in %u out, %u of the in woken by the play area",
             tick, j, rdf(j + 0x24), rdf(j + 0x28), rdf(j + 0x2c), rdf(j + 0x18), rdf(j + 0x1c), rdf(j + 0x20), rdf(j + 0x58),
             cam ? rdf(cam + 0x34) : 0.f, cam ? rdf(cam + 0x38) : 0.f, cam ? rdf(cam + 0x3c) : 0.f, clip.in_logic,
-            clip.out_logic, clip.in_render, clip.out_render);
+            clip.out_logic, clip.in_render, clip.out_render, clip.woken);
     }
-    clip.in_logic = clip.out_logic = clip.in_render = clip.out_render = 0;
+    if (clip.wake && tick % 300 == 0 && clip.woken_total)
+        LOG("vr: play area tick %u: %llu range tests answered in range so far that the game's own test had out (radius %.0f)",
+            tick, (unsigned long long)clip.woken_total, double(clip.wake_units > 0 ? clip.wake_units : xr_wake_units()));
+    clip.in_logic = clip.out_logic = clip.in_render = clip.out_render = clip.woken = 0;
 }
 
 void frozen_tick() {
@@ -592,7 +610,7 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
             script_tick();
             log_tick();
             clip_tick();
-            frozen_tick();
+            if (frozen.on) frozen_tick();
         }
         uint32_t cam = rd(ACTIVE);
         if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));
@@ -611,8 +629,9 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         capture_due = false;
         if (const char *dir = std::getenv("SM3DL_VR_CAPTURE")) std::ofstream(std::filesystem::path(dir) / "trigger").put('\n');
     }
-    if (stage == 1 && frozen.on && frozen.cache) {
-        // the draw walk follows, with this camera
+    if (stage == 1) {
+        // the draw walk follows, with this camera: the replay takes each draw's way back to world
+        // space from it, with or without the frozen cache
         uint32_t cam = rd(ACTIVE);
         float view[12] = {}, pau[9] = {};
         bool ok = cam && rd(cam) == LOOKAT_VTABLE;
@@ -632,16 +651,31 @@ extern "C" void f_0024b12c(Ctx *RECOMP_RESTRICT ctx) {
     else state.rng_other = (state.rng_other * 0x01000193u) ^ v, state.n_other++;
 }
 
-// the clipping judge's range tests: r0 the judge, s0/s1 the actor's position and radius pair,
+// the clipping judge's range tests: r0 the judge, r1 the actor's position, s0/s1 its radius pair,
 // s2 the far distance (0x33013c) or the judge's own (0x330134); r0 = 1 when the actor is in range
+static bool in_play_area(uint32_t pos) {
+    const uint32_t cam = rd(ACTIVE);
+    if (!cam || rd(cam) != LOOKAT_VTABLE || !pos || (pos & 3) || !mem::is_committed(pos) || !mem::is_committed(pos + 8)) return false;
+    const float x = rdf(pos), y = rdf(pos + 4), z = rdf(pos + 8);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    const float r = clip.wake_units > 0 ? clip.wake_units : xr_wake_units();
+    const float dx = x - rdf(cam + 0x40), dy = y - rdf(cam + 0x44), dz = z - rdf(cam + 0x48);
+    return dx * dx + dz * dz < r * r && std::fabs(dy) < 6000;
+}
 static void clip_probe(Ctx *ctx, void (*orig)(Ctx *)) {
-    if (!clip.mode) {
+    init();
+    if (!clip.mode && !clip.wake) {
         orig(ctx);
         return;
     }
     clip.judge = ctx->r[0];
+    const uint32_t pos = ctx->r[1];
     orig(ctx);
     bool in = ctx->r[0] != 0;
+    if (!in && clip.wake && !rendering && in_play_area(pos)) {
+        ctx->r[0] = 1, in = true;
+        clip.woken++, clip.woken_total++;
+    }
     (rendering ? (in ? clip.in_render : clip.out_render) : (in ? clip.in_logic : clip.out_logic))++;
     if (clip.mode == 2) ctx->r[0] = 1;
 }

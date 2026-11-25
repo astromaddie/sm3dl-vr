@@ -17,7 +17,8 @@ def vr_gpu(source):
          '// held while the headset thread records eyes that read the game\'s textures (vr_live_gpu.inc)\n'
          'static std::mutex vr_live_textures;\n#include <condition_variable>\n#include <unordered_set>\n'),
         ('#include "sm3dl_interpolate.inc"\n', '#include "sm3dl_interpolate.inc"\n#include "sm3dl_vr_replay.inc"\n'
-         '#include "sm3dl_vr_panel_vs.inc"\n#include "sm3dl_vr_panel_ps.inc"\n'),
+         '#include "sm3dl_vr_panel_vs.inc"\n#include "sm3dl_vr_panel_ps.inc"\n'
+         '#include "sm3dl_vr_fade_vs.inc"\n#include "sm3dl_vr_fade_ps.inc"\n'),
         ('void begin_list() {', '#include "vr_replay_gpu.inc"\n\nvoid begin_list() {'),
         # a cached frozen actor's draw: its own vertex buffer and the replay vertex stage's matrix
         ('    bool interpolated = false;\n};\n\nstruct TextureUpload',

@@ -320,6 +320,17 @@ Logic held 29.9 updates a second in both. One run each, so I wouldn't read much 
 
 Frames are missed in the windows with an eye dump (each one waits on a fence) and while the replay builds its first pipelines, about 85 ms each on a worker.
 
+2026-11-25: the square table is gone. The level fades into the sky past `view_radius` (0.5 m, 2,000 units) over `fade_width` (0.2 m), the anchor's height follows the ground, and the clipping judge wakes every actor in the drawn area, so the frozen cache is off by default. This reverses the 2026-11-24 "frozen, presentation only" choice at the user's request. How it works, the keys and the wear test are in VR_ARCHITECTURE.md, section 11, "The play area". Numbers in 1-1 with the same run script (forced render, synthetic seated head, 10 s windows outside the dump windows):
+
+| Build | GPU per eye standing | GPU per eye running | GPU busy | Logic updates/s | Eyes | Command thread CPU ms/s |
+|---|---|---|---|---|---|---|
+| 1843f31 (square table, frozen cache) | 2.10 ms | 2.14 ms | 55% | 29.9 | 90.0, 0 missed | about 470 |
+| 7152eae (play area) | 2.40 ms | 2.60 ms | 60 to 63% | 29.9 | 90.0, 0 missed | 466 to 496 standing, 479 to 550 running, up to about 600 near the bridge |
+
+The eye now has three passes: the quarter-size sky picture (0.05 ms), the level and the fade (2.35 ms together standing). The level's pass costs about what the whole square table did, because more of each eye is level and less is sky. The command thread works harder because more actors are awake and drawn live: about 5.9 M vertices a second standing at the start against 5.4 M before, and up to 7.1 M near the first bridge with the Goombas, coins and Cheep Cheeps there all awake. Logic held 29.9 updates a second throughout, but that is less headroom on the command thread than before, so a busier course could be where it runs out first.
+
+2026-11-25: the eyes draw the game's stencil shadows now. The volumes always reached the eyes, but the full-screen quads that darken the marked pixels were going to the HUD atlas, so the eyes had no shadows at all. Details in VR_ARCHITECTURE.md, section 11, "Shadows in the eyes".
+
 In VR the game draws 30 frames a second (`game_frames`), which holds 29.9 logic updates a second standing and running in 1-1 with the eyes at 1728 and 90 Hz. Drawing all 60 left it at 20 to 28, slow motion; the measurements and how the skip works are in VR_ARCHITECTURE.md (Game frames in VR).
 
 Two things from the first build's profile:
