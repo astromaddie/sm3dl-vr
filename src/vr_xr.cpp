@@ -1066,8 +1066,11 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         xr.want = want;
         const int now = xr.theatre ? 2 : xr.course ? 1 : 0;
         // a few game frames of the same answer before the view changes (flat needs more: a menu
-        // opening over a course keeps its first frames 3D)
-        if (want != now && xr.want_frames >= (want == 0 ? 10 : 3)) {
+        // opening over a course keeps its first frames 3D). The table only goes to the theatre after
+        // 3 s: the course timer can reach 0 at the end of a course (the time bonus) a moment before
+        // the course itself ends, and play must never flip
+        const int need = want == 0 ? 10 : want == 2 && now == 1 ? 90 : 3;
+        if (want != now && xr.want_frames >= need) {
             xr.course = want == 1, xr.theatre = want == 2;
             if (xr.course) xr.anchored = false;
             if (xr.course && xr.course_since < 0) xr.course_since = now_s();

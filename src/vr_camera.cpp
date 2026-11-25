@@ -534,11 +534,11 @@ void script_tick() {
 
 } // namespace
 
-// Whether a 3D scene is play (the table) or not (the theatre): whether the course's timer object
-// is there, *0x3e23c4 then +0x14, +0x1c, +0x90, +0x1b0, +0x24 (the chain log_tick reads the course
-// timer through). It's null on the title, the world map and the menus, and there on every logic
-// tick from entering 1-1 on, running, jumping and in the pause included (2026-11-25, runs r1, r3).
-// Set at the top of each dispatch.
+// Whether a 3D scene is play (the table) or not (the theatre): whether the course timer is running,
+// the word at +0x18 of *0x3e23c4, +0x14, +0x1c, +0x90, +0x1b0, +0x24 (the chain log_tick reads the
+// course timer through). The chain resolves on every scene, but the word is 0 on the title, the world
+// map and the menus, and 11000 counting down from the first frame of 1-1, running, jumping and the
+// pause included (2026-11-25, runs r1 and r4). Set at the top of each dispatch.
 std::atomic<int> play_state{0};
 int vr_play_state() { return play_state.load(std::memory_order_relaxed); }
 
@@ -657,7 +657,8 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
         {
             uint32_t timer = rd(0x003e23c4);
             for (uint32_t off : {0x14u, 0x1cu, 0x90u, 0x1b0u, 0x24u}) timer = timer ? rd(timer + off) : 0;
-            const bool play = timer != 0;
+            const uint32_t left = timer ? rd(timer + 0x18) : 0;
+            const bool play = left != 0 && left < 10000000;
             if (play != (play_state.load(std::memory_order_relaxed) == 1))
                 LOG("vr: game state %s at tick %u", play ? "course (play)" : "not a course", rd(TICKS));
             play_state.store(play ? 1 : 0, std::memory_order_relaxed);
