@@ -636,6 +636,7 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
 | motion_interp | 1 | 1 blends scene motion between game frames at the eyes' rate (Mario, enemies, the table's anchor), 12 to 14 ms behind; 0 shows each game frame as it comes. Added 2026-11-25 |
 | snap_angle | 30 | degrees per table snap turn |
+| snap_ease | 0.08 | seconds: a table turn starts at full speed and eases into place over about three times this (0.25 s); 0 snaps at once as before. Added 2026-11-25 |
 | move_relative | 1 | 1: the left stick moves Mario relative to where you stand (from your head toward the play area's centre, or your facing when you lean over the middle); 0: relative to the game camera, as on the 3DS. Added 2026-11-25 |
 | hud_mode | floating | floating: the course HUD in front of the play area; monitor: the whole top screen on a small monitor on its far side; off |
 | hud_range | 0.6 | metres from the recentred head to the floating HUD. Added 2026-11-25 |
@@ -662,7 +663,7 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | View, short press | Select |
 | View, hold 1 s | Recentre |
 | D-pad | D-pad; Up also uses the reserve item |
-| Right stick left or right | Turn the table by snap_angle |
+| Right stick left or right | Turn the table by snap_angle, easing into place |
 | Left grip held, right stick left or right | Table scale |
 | Left grip held, right stick up or down | Table higher and farther, or lower and nearer |
 

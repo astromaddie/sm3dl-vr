@@ -96,6 +96,7 @@ struct Settings {
     int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
     int motion_interp = 1;       // 1: scene motion blended between game frames at the display rate; 0: steps
     int snap_angle = 30;
+    float snap_ease = 0.08f;     // seconds: a table turn starts fast and eases into place (time constant); 0 snaps
     int move_relative = 1;       // 1: the left stick moves Mario relative to where you stand; 0: to the game camera
     int hud_mode = 0;            // 0 floating: the course HUD's groups between you and the play area;
                                  // 1 monitor: the whole top screen on a small monitor on its far side; 2 off
@@ -116,7 +117,7 @@ std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
-                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "motion_interp", "snap_angle", "move_relative", "hud_mode", "hud_range",
+                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "motion_interp", "snap_angle", "snap_ease", "move_relative", "hud_mode", "hud_range",
                       "hud_pitch", "hud_scale", "cutscenes", "cinema_distance",
                       "cinema_width", "cinema_separation"};
 
@@ -136,6 +137,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
     else if (k == "motion_interp") cfg.motion_interp = f != 0;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
+    else if (k == "snap_ease") cfg.snap_ease = std::clamp(f, 0.0f, 1.0f);
     else if (k == "move_relative") cfg.move_relative = int(f) ? 1 : 0;
     else if (k == "hud_mode") {
         for (int m = 0; m < 3; m++)
@@ -166,6 +168,7 @@ std::string get_key(const std::string &k) {
     else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
     else if (k == "motion_interp") std::snprintf(b, sizeof b, "%d", cfg.motion_interp);
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
+    else if (k == "snap_ease") std::snprintf(b, sizeof b, "%.2f", cfg.snap_ease);
     else if (k == "move_relative") std::snprintf(b, sizeof b, "%d", cfg.move_relative);
     else if (k == "hud_mode") std::snprintf(b, sizeof b, "%s", HUD_MODES[cfg.hud_mode]);
     else if (k == "hud_range") std::snprintf(b, sizeof b, "%.3f", cfg.hud_range);
@@ -412,7 +415,8 @@ struct Host {
     bool trig_held[2] = {}, look_armed = true, look_muted = false;
     double view_down_at = -1, select_until = 0;
     bool view_recentred = false;
-    double user_yaw = 0; // snap turns, radians
+    double user_yaw = 0; // snap turns as shown, radians (eases toward turn_target)
+    std::atomic<double> turn_target{0}; // snap turns asked for on the right stick
     // the game camera's forward on the table, as a turn to the right of straight ahead (radians)
     double cam_turn = 0;
     // how far to turn the left stick so "up" points away from you across the table (radians)
@@ -890,7 +894,7 @@ void sync_actions(double dt) {
         xr.look_armed = false;
     } else {
         if (xr.look_armed && std::fabs(rs.x) > 0.7f) {
-            xr.user_yaw += (rs.x > 0 ? 1 : -1) * cfg.snap_angle * kPi / 180;
+            xr.turn_target.store(xr.turn_target.load() + (rs.x > 0 ? 1 : -1) * cfg.snap_angle * kPi / 180);
             xr.look_armed = false;
         }
         if (std::fabs(rs.x) < 0.3f) xr.look_armed = true;
@@ -996,11 +1000,17 @@ M4 table_transform(const pica::gpu::VrLiveInfo &info, double t, M4 *rotation) {
         xr.anchor[2] += (target[2] - xr.anchor[2]) * kp;
         xr.heading += wrap_pi(want - xr.heading) * kh;
     }
-    float dist, height, sc, yaw;
+    float dist, height, sc, yaw, ease;
     {
         std::lock_guard lk(cfg_lock);
         dist = cfg.table_distance, height = cfg.table_height, sc = cfg.table_scale, yaw = cfg.table_yaw;
+        ease = cfg.snap_ease;
     }
+    // a table turn: full speed at once, then easing into place (exponential, so a second flick
+    // mid-turn just retargets)
+    const double turn = xr.turn_target.load();
+    xr.user_yaw = ease > 0 ? xr.user_yaw + (turn - xr.user_yaw) * (1 - std::exp(-dt / ease)) : turn;
+    if (std::fabs(turn - xr.user_yaw) < 1e-4) xr.user_yaw = turn;
     const double s = sc / 1000.0;
     M4 r = mul(rot_y(xr.user_yaw + yaw * kPi / 180), rot_y(xr.heading));
     // r takes the camera's forward (heading `want`) to the turn want - heading - (snap turns + table_yaw)
