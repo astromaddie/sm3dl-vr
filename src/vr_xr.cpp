@@ -59,6 +59,9 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <csignal>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #include <ctime>
 #endif
 
@@ -409,6 +412,12 @@ struct Host {
     std::thread thread;
     std::atomic<bool> active{false}, quit{false};
     bool force = false, forcing = false;
+    // SM3DL_VR_FORCE_HZ (diagnostic): eye passes paced from our own clock in forced standby
+    // (with SM3DL_VR_FORCE_HZ_FILE, only while that file exists)
+    double force_hz = 0, phantom_next = 0, last_waited = 0;
+    std::string force_hz_file;
+    bool hz_on = true;
+    SDL_GPUTexture *phantom[2] = {};
     std::string force_file;
     std::mutex pad_lock;
     Pad pad;
@@ -1034,7 +1043,7 @@ void save_png(SDL_GPUTransferBuffer *tb, const std::string &file, uint32_t w = 0
 }
 
 // one fresh pair of eyes, for display time `when`; fills xr.views
-bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char *dump) {
+bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char *dump, bool phantom = false) {
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     if (synthetic) {
         synthetic_views(views);
@@ -1155,7 +1164,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         }
     }
     uint32_t idx[2] = {};
-    for (int e = 0; e < 2; e++) {
+    for (int e = 0; e < 2 && !phantom; e++) {
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         with_queue([&] { xrAcquireSwapchainImage(xr.eyes[e].chain, &ai, &idx[e]); });
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -1311,7 +1320,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         }
     };
     for (int e = 0; e < 2; e++) {
-        draw_eye(views[e], xr.eyes[e].images[idx[e]], e);
+        draw_eye(views[e], phantom ? xr.phantom[e] : xr.eyes[e].images[idx[e]], e);
+        if (phantom) continue;
         auto &pv_out = xr.views[e];
         pv_out = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
         pv_out.pose = views[e].pose;
@@ -1396,7 +1406,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     if (!dump) SDL_SubmitGPUCommandBuffer(cmd);
     pica::gpu::vr_live_end();
     pica::gpu::vr_live_lock(false);
-    for (int e = 0; e < 2; e++) {
+    for (int e = 0; e < 2 && !phantom; e++) {
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         with_queue([&] { xrReleaseSwapchainImage(xr.eyes[e].chain, &ri); });
     }
@@ -1484,6 +1494,9 @@ void shutdown_xr() {
 }
 
 void loop() {
+#ifdef __linux__
+    pthread_setname_np(pthread_self(), "xr-eyes"); // for /proc and perf
+#endif
     xr.started = xr.perf_since = now_s();
     bool requested_exit = false;
     double quit_at = 0;
@@ -1531,6 +1544,11 @@ void loop() {
             const bool was = xr.forcing;
             xr.forcing = xr.force_file.empty() || std::filesystem::exists(xr.force_file, ec);
             if (was != xr.forcing) LOG("[vr] forced render %s", xr.forcing ? "on" : "off");
+            if (xr.force_hz > 0 && !xr.force_hz_file.empty()) {
+                const bool hz = std::filesystem::exists(xr.force_hz_file, ec);
+                if (hz != xr.hz_on) LOG("[vr] forced eyes at %.0f Hz %s", xr.force_hz, hz ? "on" : "off");
+                xr.hz_on = hz;
+            }
         }
         const bool synthetic = !fs.shouldRender && xr.forcing;
         const bool render = fs.shouldRender || xr.forcing;
@@ -1587,6 +1605,31 @@ void loop() {
         ei.layerCount = submit ? 1 : 0;
         ei.layers = submit ? layers : nullptr;
         with_queue([&] { ok(xrEndFrame(xr.session, &ei), "xrEndFrame"); });
+        // SM3DL_VR_FORCE_HZ (diagnostic): in forced standby the runtime paces at about 10 Hz, so the
+        // eye passes in between are paced from our own clock at that rate, the same recording and
+        // submits into textures of their own. The eye thread's CPU and GPU load is then the worn
+        // one's (less the compositor). A pass that starts a whole frame late counts as missed.
+        if (synthetic && xr.force_hz > 0 && xr.hz_on && xr.have_layer && !dump) {
+            const double step = 1.0 / xr.force_hz;
+            const double period = xr.last_waited > 0 ? std::clamp(t_waited - xr.last_waited, step, 0.25) : 0.1;
+            const long extra = std::lround(period / step) - 1;
+            xr.phantom_next = t_waited;
+            for (long k = 0; k < extra; k++) {
+                if (!xr.phantom[0])
+                    for (auto &p : xr.phantom) p = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
+                xr.phantom_next += step;
+                const double late = now_s() - xr.phantom_next;
+                if (late > step) xr.perf_missed++, xr.phantom_next = now_s();
+                else if (late < 0) {
+                    const double s0 = now_s();
+                    std::this_thread::sleep_for(std::chrono::duration<double>(-late));
+                    xr.sum_wait += now_s() - s0;
+                }
+                if (render_eyes(fs, fs.predictedDisplayTime, true, nullptr, true)) xr.perf_fresh++;
+                xr.perf_display++;
+            }
+        }
+        xr.last_waited = t_waited;
         xr.perf_display++;
         xr.sum_wait += t_waited - t_start;
         xr.sum_frame_cpu += thread_s() - cpu0;
@@ -1622,6 +1665,8 @@ void xr_start(SDL_GPUDevice *device) {
     if (!xr.instance || xr.thread.joinable()) return;
     xr.dev = device;
     xr.force = std::atoi(env_or("SM3DL_VR_FORCE_RENDER", "0")) != 0;
+    xr.force_hz = std::atof(env_or("SM3DL_VR_FORCE_HZ", "0"));
+    xr.force_hz_file = env_or("SM3DL_VR_FORCE_HZ_FILE", "");
     xr.dump_dir = env_or("SM3DL_VR_DUMP_DIR", "");
     xr.force_file = env_or("SM3DL_VR_FORCE_FILE", "");
     xr.dump_file = env_or("SM3DL_VR_DUMP_FILE", "");
