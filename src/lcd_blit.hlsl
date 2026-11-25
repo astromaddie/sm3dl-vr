@@ -7,6 +7,12 @@ cbuffer Blit : register(b0, space3) {
     int4 Mode;
 };
 
+// The lower screen's backdrop: near white, with a faint grey dot pattern (247 to 255).
+float backdrop(float3 c) {
+    const float lo = min(c.r, min(c.g, c.b)), spread = max(c.r, max(c.g, c.b)) - lo;
+    return smoothstep(0.92, 0.95, lo) * (1.0 - smoothstep(0.03, 0.05, spread));
+}
+
 float4 main(float4 position : SV_Position) : SV_Target0 {
     if ((Mode.x & 4) != 0) {
         // Copy the reserve item's circular slot into the rotated HUD atlas.
@@ -22,10 +28,17 @@ float4 main(float4 position : SV_Position) : SV_Target0 {
         }
         const float3 c = Source.SampleLevel(Filter, (center + offset) / lcd_size, 0).rgb;
         if ((Mode.x & 8) != 0) {
-            // Key out the lower screen's white backdrop (premultiplied), keeping
-            // the rim and the item.
-            const float lo = min(c.r, min(c.g, c.b)), spread = max(c.r, max(c.g, c.b)) - lo;
-            const float clear = smoothstep(0.88, 0.94, lo) * (1.0 - smoothstep(0.03, 0.06, spread));
+            // Clear the lower screen's white backdrop inside the ring (premultiplied).
+            // A pixel only goes if the backdrop runs unbroken from it out to the
+            // copy's edge, so white parts inside the item model stay.
+            const float len = length(offset);
+            const float2 dir = len > 0.5 ? offset / len : float2(0, -1);
+            float clear = backdrop(c);
+            for (int i = 1; i <= 30 && clear > 0.0; ++i) {
+                const float d = len + 2.0 * i;
+                if (d > Size.w) break;
+                clear = min(clear, backdrop(Source.SampleLevel(Filter, (center + dir * d) / lcd_size, 0).rgb));
+            }
             return float4(c * (1.0 - clear), 1.0 - clear);
         }
         return float4(c, 1.0);
