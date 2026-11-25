@@ -7,7 +7,8 @@
 // off it. Outside a list every thread has the cores it had before. Threads started inside a list
 // inherit the big core alone, so the lanes and the shader variant builder set their own cores.
 //
-// SM3DL_BIG_CORE=0 turns it off. SM3DL_BIG_CORE_FILE (diagnostic runs): on only while that file
+// Off by default since 2026-11-25: on the merged VR build it corrupted the eyes' textures and the
+// sky (run c1), cause not found yet. SM3DL_BIG_CORE=1 turns it on. SM3DL_BIG_CORE_FILE (diagnostic runs): on only while that file
 // exists, looked at twice a second, so one run can measure both. Included by pica.cpp
 // (tools/frame_speed.py, pica_big_core).
 #pragma once
@@ -67,7 +68,7 @@ inline bool on() {
     static const char *file = std::getenv("SM3DL_BIG_CORE_FILE");
     static const bool setting = [] {
         const char *v = std::getenv("SM3DL_BIG_CORE");
-        return !v || std::atoi(v) != 0;
+        return v && std::atoi(v) != 0; // off by default: with it on, the eyes drew corrupt textures (2026-11-25)
     }();
     if (!file) return setting;
     static std::atomic<int64_t> checked{0};

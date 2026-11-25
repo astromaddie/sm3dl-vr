@@ -290,6 +290,8 @@ So the chain on the list threads limits logic at 60, and most of it is command l
 
 The Frame's cores aren't equal. Steam gives the game cpu3-7: four Cortex-A720s (`cpu_capacity` 855 and 803) and one Cortex-X4, cpu7 (1024). The lists landed wherever the scheduler put them, and the spinning lanes sat on the X4 as often as anything. Now a thread running a command list is held on the core with the highest capacity (when one is alone at the top) and the lanes stay off it (`src/sm3dl_big_core.h`, `pica_big_core` in `tools/frame_speed.py`). It's on by default; `SM3DL_BIG_CORE=0` turns it off and `SM3DL_BIG_CORE_FILE` switches it with a file for diagnostic runs. On other machines with no single biggest core it does nothing.
 
+It's off by default for now (`SM3DL_BIG_CORE=1` turns it on). On the merged VR build (4a8d2b4, run `c1`) every eye dump came out with corrupt textures: the level a flat pale blue and the sky in scrambled blocks. The same build with `SM3DL_BIG_CORE=0` was clean, and turning the motion blend off didn't help. The last change (0834ab5, the lanes counted from the process's cores and the variant builder moved off the big core) hadn't run on the Frame before the merge. The cause isn't found yet.
+
 Per thread, CPU ms a second (`game` + `g001073b8` are the list threads), 1-1, same route and spots:
 
 | Build, window | game | g001073b8 | lanes | Dispatches/s | Logic updates/s | Commands ms/s |
