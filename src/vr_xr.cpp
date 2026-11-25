@@ -13,12 +13,13 @@
 //   before the images are released, and released before xrEndFrame.
 // - Standby (SYNCHRONIZED without shouldRender) and focus loss: no eyes, no input, the game waits
 //   at the top of its next dispatch (vr_camera.cpp), and the loop keeps polling.
-// - The table: in the play space (LOCAL, recentred on a View hold), a table_size square whose top
-//   is table_height below the head and whose centre is table_distance in front of it. The level sits
-//   on it at table_scale metres per 1000 game units, centred on the game camera's target and turned
-//   so the game camera looks away from you (both smoothed). Geometry past the table's sides, or more
-//   than table_depth below its top, is cut by clip planes in the replay vertex stage, and a plain
-//   base fills the cut. The sky stays at infinity around the head.
+// - The play area: in the play space (LOCAL, recentred on a View hold), centred table_distance in
+//   front of the head with its top table_height below it. The level sits on it at table_scale
+//   metres per 1000 game units, centred on the game camera's target (its height on the ground the
+//   target has been on, so jumps don't bob the world) and turned so the game camera looks away from
+//   you (all smoothed). It's drawn in full out to view_radius from the centre and fades into the
+//   game's sky over fade_width past that, and below view_below and above view_above
+//   (src/vr_fade.hlsl); nothing past the fade is drawn. The sky stays at infinity around the head.
 //
 // Settings: <data dir>/vr.ini (key=value; only the keys you change are written), each overridable
 // with SM3DL_VR_<KEY>. Diagnostics (one-shot diag.env only): SM3DL_VR_FORCE_RENDER=1 draws in
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <deque>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -69,6 +71,8 @@ void xr_start(SDL_GPUDevice *) {}
 bool xr_input(frontend::Input &) { return false; }
 void xr_hold_game() {}
 int xr_game_frames() { return 60; }
+// the play area's defaults (view_radius 0.5 and fade_width 0.2 at table_scale 0.25) plus the margin
+float xr_wake_units() { return (0.5f + 0.2f) / 0.25f * 1000 + 600; }
 #else
 
 namespace {
@@ -77,13 +81,14 @@ constexpr double kPi = 3.14159265358979323846;
 
 // ---- settings (settings-standard.md key names where they apply) ----
 struct Settings {
-    float table_distance = 0.6f; // metres from the recentred head to the table's centre
+    float table_distance = 0.7f; // metres from the recentred head to the play area's centre
     float table_height = -0.5f;  // metres from the head to the table top (below it)
     float table_scale = 0.25f;   // metres per 1000 game units (Mario is about 100 units tall)
-    float table_size = 0.7f;     // metres, the square table's side; the level is cut at its edges
-    float table_depth = 0.15f;   // metres below the top that the level still shows (pits, lower ground)
-    float table_ceiling = 0.6f;  // metres above the top that the level still shows
-    int table_edge = 1;          // 1: cut the level at the table and draw its base; 0: no cut
+    float view_radius = 0.5f;    // metres from the centre that the level is drawn in full
+    float fade_width = 0.2f;     // metres past view_radius (and view_below and view_above) it fades out over
+    float view_below = 0.6f;     // metres below the table top before the level starts to fade
+    float view_above = 0.4f;     // metres above the table top before it starts to fade
+    int view_fade = 1;           // 1: fade the level out past those; 0: draw it all (diagnostics)
     float table_yaw = 0;         // degrees, on top of the game camera's heading
     int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
     int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
@@ -92,7 +97,7 @@ struct Settings {
     int hud_mode = 0;            // 0 floating: the course HUD's groups over the table's far edge;
                                  // 1 monitor: the whole top screen on a small monitor there; 2 off
     float hud_height = 0.14f;    // metres from the table top to the HUD's top edge
-    float hud_distance = 0.03f;  // metres behind the table's far edge
+    float hud_distance = 0.0f;   // metres further than its place over the far side (0: its corners just inside view_radius)
     float hud_scale = 1.0f;      // 1: 1.25 mm per 3DS pixel (digits about 1 degree tall from the seat)
 } cfg;
 const char *HUD_MODES[] = {"floating", "monitor", "off"};
@@ -101,8 +106,8 @@ std::filesystem::path cfg_path;
 std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
-const char *KEYS[] = {"table_distance", "table_height", "table_scale", "table_size", "table_depth", "table_ceiling", "table_edge",
-                      "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_mode", "hud_height",
+const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
+                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_mode", "hud_height",
                       "hud_distance", "hud_scale"};
 
 void set_key(const std::string &k, const std::string &v) {
@@ -110,10 +115,11 @@ void set_key(const std::string &k, const std::string &v) {
     if (k == "table_distance") cfg.table_distance = std::clamp(f, 0.2f, 3.0f);
     else if (k == "table_height") cfg.table_height = std::clamp(f, -1.5f, 0.5f);
     else if (k == "table_scale") cfg.table_scale = std::clamp(f, 0.02f, 10.0f);
-    else if (k == "table_size") cfg.table_size = std::clamp(f, 0.2f, 3.0f);
-    else if (k == "table_depth") cfg.table_depth = std::clamp(f, 0.0f, 2.0f);
-    else if (k == "table_ceiling") cfg.table_ceiling = std::clamp(f, 0.05f, 5.0f);
-    else if (k == "table_edge") cfg.table_edge = int(f) ? 1 : 0;
+    else if (k == "view_radius") cfg.view_radius = std::clamp(f, 0.1f, 3.0f);
+    else if (k == "fade_width") cfg.fade_width = std::clamp(f, 0.02f, 1.0f);
+    else if (k == "view_below") cfg.view_below = std::clamp(f, 0.0f, 3.0f);
+    else if (k == "view_above") cfg.view_above = std::clamp(f, 0.0f, 3.0f);
+    else if (k == "view_fade") cfg.view_fade = int(f) ? 1 : 0;
     else if (k == "table_yaw") cfg.table_yaw = std::fmod(f, 360.0f);
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
@@ -131,10 +137,11 @@ std::string get_key(const std::string &k) {
     if (k == "table_distance") std::snprintf(b, sizeof b, "%.3f", cfg.table_distance);
     else if (k == "table_height") std::snprintf(b, sizeof b, "%.3f", cfg.table_height);
     else if (k == "table_scale") std::snprintf(b, sizeof b, "%.4f", cfg.table_scale);
-    else if (k == "table_size") std::snprintf(b, sizeof b, "%.3f", cfg.table_size);
-    else if (k == "table_depth") std::snprintf(b, sizeof b, "%.3f", cfg.table_depth);
-    else if (k == "table_ceiling") std::snprintf(b, sizeof b, "%.3f", cfg.table_ceiling);
-    else if (k == "table_edge") std::snprintf(b, sizeof b, "%d", cfg.table_edge);
+    else if (k == "view_radius") std::snprintf(b, sizeof b, "%.3f", cfg.view_radius);
+    else if (k == "fade_width") std::snprintf(b, sizeof b, "%.3f", cfg.fade_width);
+    else if (k == "view_below") std::snprintf(b, sizeof b, "%.3f", cfg.view_below);
+    else if (k == "view_above") std::snprintf(b, sizeof b, "%.3f", cfg.view_above);
+    else if (k == "view_fade") std::snprintf(b, sizeof b, "%d", cfg.view_fade);
     else if (k == "table_yaw") std::snprintf(b, sizeof b, "%.1f", cfg.table_yaw);
     else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
@@ -146,6 +153,13 @@ std::string get_key(const std::string &k) {
     else if (k == "hud_scale") std::snprintf(b, sizeof b, "%.2f", cfg.hud_scale);
     else b[0] = 0;
     return b;
+}
+
+// The actors the game keeps awake (vr_camera.cpp): everything within the fade's outer radius of the
+// game camera's target, plus a margin for the anchor's lag behind it, in game units
+std::atomic<float> wake_units{(0.5f + 0.2f) / 0.25f * 1000 + 600};
+void publish_wake() {
+    wake_units.store((cfg.view_radius + cfg.fade_width) / cfg.table_scale * 1000 + 600, std::memory_order_relaxed);
 }
 
 void load_settings() {
@@ -168,6 +182,7 @@ void load_settings() {
     std::string s;
     for (const char *k : KEYS) s += std::string(" ") + k + "=" + get_key(k);
     LOG("[vr] settings%s (%s)", s.c_str(), cfg_path.string().c_str());
+    publish_wake();
 }
 
 // writes the keys changed in the headset, keeping every other line as it was (atomic rename)
@@ -266,6 +281,30 @@ M4 view_of(const XrPosef &p) {
         v.m[i * 4 + 3] = -(v.m[i * 4] * p.position.x + v.m[i * 4 + 1] * p.position.y + v.m[i * 4 + 2] * p.position.z);
     return v;
 }
+M4 inverse(const M4 &m) {
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m.m[i * 4 + j] : double(j - 4 == i);
+    for (int c = 0; c < 4; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 4; r++)
+            if (std::fabs(a[r][c]) > std::fabs(a[piv][c])) piv = r;
+        if (std::fabs(a[piv][c]) < 1e-30) return M4{};
+        if (piv != c)
+            for (int j = 0; j < 8; j++) std::swap(a[c][j], a[piv][j]);
+        const double d = a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] /= d;
+        for (int r = 0; r < 4; r++)
+            if (r != c) {
+                const double f = a[r][c];
+                for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+            }
+    }
+    M4 out;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out.m[i * 4 + j] = a[i][j + 4];
+    return out;
+}
 M4 rotation_only(M4 v) {
     v.m[3] = v.m[7] = v.m[11] = 0;
     return v;
@@ -355,6 +394,7 @@ struct Host {
     // the table anchor, smoothed (world units, radians)
     double anchor[3] = {}, heading = 0;
     bool anchored = false;
+    std::deque<std::pair<double, double>> ground; // (time, target height): its low envelope is the ground
     uint64_t anchor_serial = 0;
     double last_anchor_t = 0;
     int course_frames = 0, flat_frames = 0;
@@ -806,6 +846,7 @@ void sync_actions(double dt) {
             edited.insert("table_height"), edited.insert("table_distance");
         }
         if (sx || sy) cfg_dirty_at = t;
+        if (sx) publish_wake();
         xr.look_armed = false;
     } else {
         if (xr.look_armed && std::fabs(rs.x) > 0.7f) {
@@ -893,14 +934,23 @@ M4 table_transform(const pica::gpu::VrLiveInfo &info, double t, M4 *rotation) {
                             (target[2] - xr.anchor[2]) * (target[2] - xr.anchor[2]));
     double dt = std::clamp(t - xr.last_anchor_t, 0.0, 0.1);
     xr.last_anchor_t = t;
+    // The height follows the ground, not the target: the lowest the target has been over the last
+    // 2 s (a jump is up and down again well inside that), eased in over 1.5 s. Climbing onto a wall
+    // or a lift moves the world down slowly once he's stayed up there; a drop moves it at once.
+    while (!xr.ground.empty() && xr.ground.front().first < t - 2.0) xr.ground.pop_front();
+    xr.ground.push_back({t, target[1]});
+    double ground = target[1];
+    for (const auto &g : xr.ground) ground = std::min(ground, g.second);
     if (!xr.anchored || jump > 3000) { // a cut, a new course: snap
         std::memcpy(xr.anchor, target, sizeof target);
         xr.heading = want;
         xr.anchored = true;
+        xr.ground.clear();
+        xr.ground.push_back({t, target[1]});
     } else {
-        const double kp = 1 - std::exp(-dt / 0.6), ky = 1 - std::exp(-dt / 1.2), kh = 1 - std::exp(-dt / 1.5);
+        const double kp = 1 - std::exp(-dt / 0.6), ky = 1 - std::exp(-dt / 1.5), kh = 1 - std::exp(-dt / 1.5);
         xr.anchor[0] += (target[0] - xr.anchor[0]) * kp;
-        xr.anchor[1] += (target[1] - xr.anchor[1]) * ky;
+        xr.anchor[1] += (ground - xr.anchor[1]) * ky;
         xr.anchor[2] += (target[2] - xr.anchor[2]) * kp;
         xr.heading += wrap_pi(want - xr.heading) * kh;
     }
@@ -920,6 +970,9 @@ void save_png(SDL_GPUTransferBuffer *tb, const std::string &file, uint32_t w = 0
     auto *px = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(xr.dev, tb, false));
     if (!px) return;
     if (!w) w = xr.w, h = xr.h;
+    // the eyes' alpha holds the fade's kept fraction, which the opaque eye layer never shows
+    if (file.find("_hud") == std::string::npos)
+        for (size_t i = 3; i < size_t(w) * h * 4; i += 4) px[i] = 255;
     SDL_Surface *s = SDL_CreateSurfaceFrom(int(w), int(h), SDL_PIXELFORMAT_ABGR8888, px, int(w * 4));
     if (s && SDL_SavePNG(s, file.c_str())) LOG("[vr-dump] wrote %s", file.c_str());
     if (s) SDL_DestroySurface(s);
@@ -974,27 +1027,37 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
-    float t_dist, t_height, t_size, t_depth, t_ceiling, h_height, h_distance, h_scale;
-    int t_edge, h_mode;
+    float t_dist, t_height, h_height, h_distance, h_scale;
+    int h_mode;
+    pica::gpu::VrArea area;
+    bool limit = true;
     {
         std::lock_guard lk(cfg_lock);
-        t_dist = cfg.table_distance, t_height = cfg.table_height, t_size = cfg.table_size, t_depth = cfg.table_depth;
-        t_ceiling = cfg.table_ceiling, t_edge = cfg.table_edge;
+        t_dist = cfg.table_distance, t_height = cfg.table_height;
+        area.radius = cfg.view_radius, area.fade = cfg.fade_width, area.below = cfg.view_below, area.above = cfg.view_above;
+        area.fade_on = cfg.view_fade != 0;
         h_mode = cfg.hud_mode, h_height = cfg.hud_height, h_distance = cfg.hud_distance, h_scale = cfg.hud_scale;
     }
-    if (dump && std::strstr(dump, "noedge")) t_edge = 0; // diagnostic views of the whole level
-    // the table's sides and floor as play-space planes (inside >= 0), then in world space
-    double edges[24] = {};
+    // diagnostic views: the whole level, or only the hexagon's cut without the fade
+    if (dump && std::strstr(dump, "noedge")) limit = false;
+    if (dump && std::strstr(dump, "nofade")) area.fade_on = false;
+    if (!area.fade_on && !(dump && std::strstr(dump, "nofade"))) limit = false;
+    area.centre[0] = 0, area.centre[1] = t_height, area.centre[2] = float(-t_dist);
+    std::memcpy(area.table, table.m, sizeof area.table);
     {
-        const double half = t_size / 2, cz = -t_dist, fy = t_height - t_depth, cy = t_height + t_ceiling;
-        const double rows[6][4] = {{1, 0, 0, half}, {-1, 0, 0, half}, {0, 0, 1, half - cz}, {0, 0, -1, half + cz},
-                                   {0, 1, 0, -fy}, {0, -1, 0, cy}};
-        for (int r = 0; r < 6; r++)
-            for (int c = 0; c < 4; c++) {
+        // nothing past the fade is drawn: six planes, a hexagon whose sides sit just outside its
+        // outer radius (planes cut big ground triangles exactly, where a radius per vertex wouldn't),
+        // as play-space rows (inside >= 0), then in world space
+        const double R = area.radius + area.fade + 0.005, cz = -t_dist;
+        for (int r = 0; r < 6; r++) {
+            const double a = (r * 60 + 30) * kPi / 180, c = std::cos(a), s = std::sin(a);
+            const double row[4] = {-c, 0, -s, R + s * cz};
+            for (int col = 0; col < 4; col++) {
                 double v = 0;
-                for (int k = 0; k < 4; k++) v += rows[r][k] * table.m[k * 4 + c];
-                edges[r * 4 + c] = v;
+                for (int k = 0; k < 4; k++) v += row[k] * table.m[k * 4 + col];
+                area.planes[r * 4 + col] = v;
             }
+        }
     }
     uint32_t idx[2] = {};
     for (int e = 0; e < 2; e++) {
@@ -1025,24 +1088,8 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         M4 sky = mul(p, mul(rotation_only(v), mul(rot, scale(SKY_M / 83300.0, SKY_M / 83300.0, SKY_M / 83300.0))));
         pica::gpu::VrPanel panels[12];
         int np = 0;
-        if (xr.course && t_edge) {
-            // the table's base: a plain slab whose top is the level's floor cut, a rim wider than the cut
-            const double side = t_size + 0.03, fy = t_height - t_depth, slab = 0.05, cz = -t_dist;
-            auto solid = [&](const M4 &model, float shade) {
-                to_float(mul(pv, model), panels[np].mvp);
-                panels[np].solid = true;
-                const float base[3] = {0.20f, 0.14f, 0.10f};
-                for (int c = 0; c < 3; c++) panels[np].color[c] = base[c] * shade;
-                panels[np].color[3] = 1;
-                np++;
-            };
-            solid(mul(translate(0, fy, cz), mul(rot_x(-kPi / 2), scale(side, side, 1))), 1.0f);
-            for (int k = 0; k < 4; k++) {
-                const double a = k * kPi / 2;
-                M4 at = mul(translate(0, fy - slab / 2, cz), mul(rot_y(a), translate(0, 0, side / 2)));
-                solid(mul(at, scale(side, slab, 1)), k == 0 ? 0.75f : 0.55f);
-            }
-        }
+        pica::gpu::VrArea eye_area = area;
+        to_float(inverse(pv), eye_area.unproject);
         if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
             // the floating HUD: the game's own HUD sprites in a few groups hanging over the far
             // edge, at its depth, each group turned to face the seated head (like a scoreboard over
@@ -1057,8 +1104,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             const Crop timer{info.hud_right[0], info.hud_right[1], info.hud_right[2], info.hud_right[3], false};
             const Crop medals{0, 0, 134, 40, true}, lives{140, 0, 78, 40, true};
             const double s = 0.00125 * h_scale; // metres per 3DS pixel
-            const double top_y = t_height + h_height, z = -t_dist - t_size / 2 - h_distance;
-            const double side = t_size / 2 - 0.02;
+            // over the far side, with its outer corners just inside view_radius, so the fade
+            // never reaches it and it depth-tests against the level as before
+            const double side = 0.30, in = std::max(0.0, double(area.radius) - 0.02);
+            const double top_y = t_height + h_height, z = -t_dist - std::sqrt(std::max(0.0, in * in - side * side)) - h_distance;
             // one group: its quads stacked downward from its top edge, centred on x
             auto group = [&](double cx, std::initializer_list<Crop> crops, double align) {
                 double gh = 0, gw = 0;
@@ -1090,7 +1139,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             // the monitor: the whole top screen on a small screen standing on the far edge's rim,
             // leaning back to face the seated head
             const double pw = 0.24, ph = pw * lh / lw, lean = 0.46;
-            double cx = 0, cz = -t_dist - t_size / 2 - 0.025, cy = t_height + 0.005 + ph / 2 * std::cos(lean);
+            double cx = 0, cz = -t_dist - area.radius * 0.8, cy = t_height + 0.005 + ph / 2 * std::cos(lean);
             double face = std::atan2(cx, -cz); // toward the head (the play space's origin)
             M4 model = mul(translate(cx, cy, cz - ph / 2 * std::sin(lean)),
                            mul(rot_y(-face), mul(rot_x(-lean), scale(pw, ph, 1))));
@@ -1114,7 +1163,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         static const float flat_clear[4] = {0.05f, 0.05f, 0.06f, 1};
         pica::gpu::vr_live_eye(cmd, target, xr.eyes[e].depth, xr.w, xr.h, xr.course ? world.m : nullptr, sky.m,
                                xr.course ? info.clear : flat_clear, panels, np,
-                               xr.course && t_edge ? edges : nullptr, overlay_pass);
+                               xr.course && limit ? &eye_area : nullptr, overlay_pass);
     };
     for (int e = 0; e < 2; e++) {
         draw_eye(views[e], xr.eyes[e].images[idx[e]], e);
@@ -1215,9 +1264,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             SDL_ReleaseGPUTexture(xr.dev, pd.tex);
         }
         LOG("[vr-dump] %s: course %d, frame %llu, %d world (%d cached), %d sky, %d hud draws, anchor %.0f %.0f %.0f "
+            "(target height %.0f) "
             "heading %.1f deg, head yaw %.1f pitch %.1f at %.3f %.3f %.3f; %d overlay and %d backdrop draws left out",
             dump, int(xr.course), (unsigned long long)info.serial, info.world, info.cached, info.sky, info.hud,
-            xr.anchor[0], xr.anchor[1], xr.anchor[2], xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
+            xr.anchor[0], xr.anchor[1], xr.anchor[2], double(info.pau[4]), xr.heading * 57.2958, double(xr.diag_yaw), double(xr.diag_pitch),
             double(xr.diag_pos[0]),
             double(xr.diag_pos[1]), double(xr.diag_pos[2]), info.overlay, info.backdrop);
         LOG("[vr-dump] %s: hud strip %d, coins crop %.0f %.0f %.0fx%.0f, timer crop %.0f %.0f %.0fx%.0f", dump,
@@ -1429,6 +1479,7 @@ bool xr_input(frontend::Input &in) {
 }
 
 int xr_game_frames() { return xr.active ? cfg.game_frames : 60; }
+float xr_wake_units() { return wake_units.load(std::memory_order_relaxed); }
 
 void xr_hold_game() {
     if (!xr.active || xr.force) return;

@@ -211,6 +211,16 @@ if(SM3DL_VR)
             VERBATIM)
         target_sources(SuperMario3DLand PRIVATE "${header}")
     endforeach()
+    foreach(entry vs ps)
+        set(header "${CMAKE_CURRENT_BINARY_DIR}/sm3dl_vr_fade_${entry}.inc")
+        add_custom_command(OUTPUT "${header}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_lcd.py"
+                    "${DXC}" "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_fade.hlsl" "${header}"
+                    --entry "${entry}_main" --symbol "sm3dl_vr_fade_${entry}" --profile "${entry}_6_0"
+            DEPENDS tools/compile_lcd.py src/vr_fade.hlsl "${DXC}"
+            VERBATIM)
+        target_sources(SuperMario3DLand PRIVATE "${header}")
+    endforeach()
     target_sources(SuperMario3DLand PRIVATE "${VR_HEADER}" src/vr_camera.cpp src/vr_xr.cpp)
     set_source_files_properties("${RUNTIME}/src/video/gpu/gpu.cpp" PROPERTIES OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/vr_replay_gpu.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/vr_live_gpu.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/vr_live.h")

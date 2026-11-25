@@ -2,9 +2,10 @@
 // moves a captured clip-space vertex to another eye:
 //   E = P_eye * V_eye * T_table * V_cap^-1 * P_cap^-1
 // The PICA depth rules stay as in pica.vert: clip distances for z in [-w, 0], then the
-// game's depth scale and offset. The table's edges are six more clip distances: `box`,
-// `floor_plane` and `ceiling_plane` are the table's side planes, floor and ceiling, already composed with the draw's way back
-// to world space, so each is one dot product with the captured vertex (zero rows: nothing cut).
+// game's depth scale and offset. The play area's limit is six more clip distances: `box`,
+// `floor_plane` and `ceiling_plane` hold a hexagon's six side planes just outside the fade's outer
+// radius (vr_fade.hlsl does the fade itself), already composed with the draw's way back to world
+// space, so each is one dot product with the captured vertex (zero rows: nothing cut).
 
 struct VSIn {
     [[vk::location(0)]] float4 pos : TEXCOORD0;
@@ -31,9 +32,9 @@ struct VSOut {
     float4 depth;     // x: scale, y: offset
     row_major float4x4 eye; // E, then the viewport refit the runtime applies
     float4 opts;      // x: 1 = fog from the source depth (headset eyes; see wdepth below)
-    row_major float4x4 box; // the table's four sides, inside >= 0
-    float4 floor_plane;     // the table's floor, inside >= 0
-    float4 ceiling_plane;   // and its ceiling
+    row_major float4x4 box; // the play area's hexagon: four of its sides, inside >= 0
+    float4 floor_plane;     // its fifth side (the name is the old table's)
+    float4 ceiling_plane;   // and its sixth
 };
 
 VSOut main(VSIn v) {
