@@ -111,15 +111,8 @@ if(MSVC)
     target_compile_options(game_code PRIVATE /bigobj /fp:precise /w
         $<IF:$<BOOL:${SM3DL_FAST_BUILD}>,/Od,/O1>)
 else()
-    # The Frame's game thread is short of time at 60 game frames in VR, and -O2 costs the build
-    # about a fifth more than -O1 per file.
-    if(SM3DL_AARCH64)
-        set(SM3DL_GAME_CODE_OPT -O2)
-    else()
-        set(SM3DL_GAME_CODE_OPT -O1)
-    endif()
     target_compile_options(game_code PRIVATE -ffp-contract=off -fwrapv -w
-        $<IF:$<BOOL:${SM3DL_FAST_BUILD}>,-O0,${SM3DL_GAME_CODE_OPT}>)
+        $<IF:$<BOOL:${SM3DL_FAST_BUILD}>,-O0,-O1>)
 endif()
 
 set(RUNTIME_FILES
