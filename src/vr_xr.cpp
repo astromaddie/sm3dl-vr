@@ -71,8 +71,8 @@ void xr_start(SDL_GPUDevice *) {}
 bool xr_input(frontend::Input &) { return false; }
 void xr_hold_game() {}
 int xr_game_frames() { return 60; }
-// the play area's defaults (view_radius 0.5 and fade_width 0.2 at table_scale 0.25) plus the margin
-float xr_wake_units() { return (0.5f + 0.2f) / 0.25f * 1000 + 600; }
+// the play area's defaults (view_radius 0.7 and fade_width 0.25 at table_scale 0.25) plus the margin
+float xr_wake_units() { return (0.7f + 0.25f) / 0.25f * 1000 + 600; }
 #else
 
 namespace {
@@ -84,8 +84,8 @@ struct Settings {
     float table_distance = 0.7f; // metres from the recentred head to the play area's centre
     float table_height = -0.5f;  // metres from the head to the table top (below it)
     float table_scale = 0.25f;   // metres per 1000 game units (Mario is about 100 units tall)
-    float view_radius = 0.5f;    // metres from the centre that the level is drawn in full
-    float fade_width = 0.2f;     // metres past view_radius (and view_below and view_above) it fades out over
+    float view_radius = 0.7f;    // metres from the centre that the level is drawn in full
+    float fade_width = 0.25f;    // metres past view_radius (and view_below and view_above) it fades out over
     float view_below = 0.6f;     // metres below the table top before the level starts to fade
     float view_above = 0.4f;     // metres above the table top before it starts to fade
     int view_fade = 1;           // 1: fade the level out past those; 0: draw it all (diagnostics)
@@ -160,7 +160,7 @@ std::string get_key(const std::string &k) {
 
 // The actors the game keeps awake (vr_camera.cpp): everything within the fade's outer radius of the
 // game camera's target, plus a margin for the anchor's lag behind it, in game units
-std::atomic<float> wake_units{(0.5f + 0.2f) / 0.25f * 1000 + 600};
+std::atomic<float> wake_units{(0.7f + 0.25f) / 0.25f * 1000 + 600};
 void publish_wake() {
     wake_units.store((cfg.view_radius + cfg.fade_width) / cfg.table_scale * 1000 + 600, std::memory_order_relaxed);
 }

@@ -1101,9 +1101,11 @@ void vr_live_hud(bool strip, bool atlas) {
 void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTexture *depth, uint32_t w, uint32_t h,
                  const double *world, const double *sky, const float clear[4], const VrPanel *panels, int npanels,
                  const VrArea *area, bool overlay_only) {
-    // the fade needs the eye's depth afterwards, and a sky to fade into
+    // the fade needs the eye's depth afterwards, and a picture of what's behind the level to fade
+    // into: the sky fill and the dome. A course with no dome (1-2's stone halls) fades into the
+    // fill alone, the game's own colour above its view, which is what the eye shows around it.
     const bool fade = area && area->fade_on && world && vrl::fade_pipe && vrl::eye_frame && !overlay_only &&
-                      vrl::eye_frame->sky > 0 && (vrl::dbg_mask < 0 || (vrl::dbg_mask & 1));
+                      (vrl::dbg_mask < 0 || (vrl::dbg_mask & 1));
     SDL_GPUColorTargetInfo ct{};
     ct.texture = color, ct.clear_color = {clear[0], clear[1], clear[2], 1};
     ct.load_op = SDL_GPU_LOADOP_CLEAR, ct.store_op = SDL_GPU_STOREOP_STORE;
