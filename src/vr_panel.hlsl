@@ -1,4 +1,4 @@
-// VR panels drawn into the headset eyes: a textured quad (the game's HUD at the table's far edge,
+// VR panels drawn into the headset eyes: a textured quad (the floating course HUD,
 // or the top and bottom screens in menus). The quad is the unit square around its centre; `mvp`
 // takes it to the eye's clip space (PICA depth convention, z in [-w, 0], as the world draws).
 
@@ -30,7 +30,8 @@ VSOut vs_main(uint id : SV_VertexID) {
 cbuffer Frag : register(b0, space3) {
     float4 opts; // x: the least alpha (a dark backing under a HUD), y: 1 = colour is already premultiplied,
                  // z: 1 = a flat colour (tint) instead of the texture; 2 = the average of a row of the
-                 // texture (uv_rect.y, from tint.x to tint.y), at weight opts.w (the sky fill)
+                 // texture (uv_rect.y, from tint.x to tint.y), at weight opts.w (the sky fill);
+                 // for a texture, w fades it out (0 shown, 1 gone)
     float4 tint;
 };
 
@@ -45,5 +46,5 @@ float4 ps_main(VSOut i) : SV_Target0 {
     float4 c = image.Sample(image_sampler, i.uv);
     float a = max(c.a, opts.x);
     float3 rgb = opts.y > 0.5 ? c.rgb : c.rgb * c.a;
-    return float4(rgb, a);
+    return float4(rgb, a) * (1.0 - opts.w);
 }
