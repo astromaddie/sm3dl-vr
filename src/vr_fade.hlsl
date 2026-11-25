@@ -3,8 +3,9 @@
 // game's sky over it by how far out it is: nothing within view_radius of the play area's centre,
 // easing to all of it over fade_width, and the same easing below view_below and above view_above.
 // The sky comes from a quarter-size picture of the eye's own sky (the dome and its cloud layers,
-// drawn just before), so the level fades into the sky behind it like fog, with no blending or
-// discard in the level's draws.
+// drawn just before; in a course with no dome it's the sky fill alone, the game's colour above its
+// view), so the level fades into what's behind it like fog, with no blending or discard in the
+// level's draws.
 
 struct VSOut {
     float4 position : SV_Position;
