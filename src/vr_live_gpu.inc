@@ -538,8 +538,11 @@ void vrl_transfer(Surface *src, bool top, bool right_eye) {
     std::shared_ptr<vrl::Frame> shared(f.release());
     {
         std::lock_guard lk(vrl::frame_lock);
+        // the eyes keep up at 90 Hz and take one at a time; with the motion log (measuring, standby at
+        // about 10 Hz) they take every frame, so the log has them all
+        static const size_t keep = std::getenv("SM3DL_VR_MOTION_LOG") ? 12 : 3;
         vrl::fresh.push_back(shared);
-        while (vrl::fresh.size() > 3) vrl::fresh.pop_front();
+        while (vrl::fresh.size() > keep) vrl::fresh.pop_front();
         vrl::latest = std::move(shared);
     }
     vrl::published++;
