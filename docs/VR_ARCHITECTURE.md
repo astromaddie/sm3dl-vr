@@ -374,7 +374,7 @@ After wearing the square table the user asked for a bigger playfield, above all 
 What it is now (`src/vr_xr.cpp`, `src/vr_live_gpu.inc`, `src/vr_fade.hlsl`):
 
 - The play area is centred 0.7 m in front of the recentred head (`table_distance`, 0.6 before), its top 0.5 m below the head, at 0.25 m per 1000 units as before.
-- The level is drawn in full out to 0.5 m from the centre (`view_radius`, 2,000 units) and fades into the sky over the next 0.2 m (`fade_width`), so it's gone by 0.7 m (2,800 units). That's 1 m across in full and 1.4 m with the fade, against the old 0.7 m square (2,800 units across).
+- The level is drawn in full out to 0.7 m from the centre (`view_radius`, 2,800 units) and fades into the sky over the next 0.25 m (`fade_width`), so it's gone by 0.95 m (3,800 units). That's 1.4 m across in full and 1.9 m with the fade, against the old 0.7 m square (2,800 units across). It was 0.5 and 0.2 until it was widened later on 2026-11-25 ("Wider, and courses with no sky", below).
 - The fade is horizontal, a cylinder, so nothing below or above Mario is cut. The level also fades below 0.6 m under the table top (`view_below`, 2,400 units) and above 0.4 m over it (`view_above`, just under eye height), over the same width. Pits read as deep, and nothing tall comes up into your face.
 - Nothing past the fade is drawn. Six clip planes make a hexagon just outside the outer radius (planes cut big ground triangles exactly; a radius per vertex would cut them along chords inside the circle), and a draw whose world-space bounds lie wholly outside it, or wholly past the vertical fades, is skipped. The bounds come from each draw's raw vertices through its way back to world space, worked out once per new game frame on the headset thread. In 1-1 that skips about 5% of the world draws; most of the level's big pieces reach into the play area.
 - No base, no slab. There's no table edge for one to belong to any more, and a dark shape under the play area would show through pits as a slab. The level just ends in sky.
@@ -393,7 +393,7 @@ The HUD stays where the fade can't reach it: its groups sit over the far side wi
 
 The height follows the ground (`table_transform`). The anchor's height was the camera's target smoothed over 1.2 s, and the table cut the level 0.15 m below it, so up on the step walls at the start of 1-1 the ground below Mario was cut away. Now the anchor's height is the lowest the target has been over the last 2 s, eased in over 1.5 s. A jump is up and down well inside 2 s, so the world doesn't bob; climbing onto a wall or a lift moves it down slowly once Mario has stayed up there, and a drop moves it at once. In 1-1 the game's camera target doesn't even rise with a plain jump (the dumps' `target height` stays at -1000 through a burst of six jumps), so the envelope mostly matters for walls, lifts and slopes. With no floor cut the ground below Mario is always there anyway; the envelope keeps it from sliding around.
 
-Everything drawn moves. The clipping judge's range tests (`0x33013c`, and `0x330134`, which the recompiler inlined) also answer "in range" for an actor within a cylinder around the game camera's target: the outer fade radius in game units plus 600 units for the anchor's lag behind the target, 3,400 units at the defaults, and 6,000 units up or down (`src/vr_camera.cpp`, `in_play_area`). The test reads the actor's position from `r1` (the range test passes it straight to `0x27cb64` with the judge's camera position) and the target from the active camera, in the logic tick, so it doesn't depend on the headset's timing. It's OR'd with the game's own test, so the game's camera and its own reach are unchanged, and actors past the cylinder are clipped as the game does it. The radius follows `view_radius`, `fade_width` and `table_scale` (`xr_wake_units`), so changing the size in the headset changes how far out things wake. `SM3DL_VR_WAKE=0` turns it off and `=<units>` fixes the radius.
+Everything drawn moves. The clipping judge's range tests (`0x33013c`, and `0x330134`, which the recompiler inlined) also answer "in range" for an actor within a cylinder around the game camera's target: the outer fade radius in game units plus 600 units for the anchor's lag behind the target, 4,400 units at the defaults (3,400 before the widening), and 6,000 units up or down (`src/vr_camera.cpp`, `in_play_area`). The test reads the actor's position from `r1` (the range test passes it straight to `0x27cb64` with the judge's camera position) and the target from the active camera, in the logic tick, so it doesn't depend on the headset's timing. It's OR'd with the game's own test, so the game's camera and its own reach are unchanged, and actors past the cylinder are clipped as the game does it. The radius follows `view_radius`, `fade_width` and `table_scale` (`xr_wake_units`), so changing the size in the headset changes how far out things wake. `SM3DL_VR_WAKE=0` turns it off and `=<units>` fixes the radius.
 
 | Test (7152eae on the Frame, 1-1) | Result | Evidence |
 |---|---|---|
@@ -406,6 +406,26 @@ Everything drawn moves. The clipping judge's range tests (`0x33013c`, and `0x330
 | Rims over the sky (89ed5fe) | The lean view's green line and the specks at the tree's foot are gone in both eyes. Rim and foliage coloured pixels sitting in the sky, over every dump: 5,876 before, 79 after, and the 79 are level edges that are the same with the fade off. GPU per eye 2.38 ms against 2.36 before, from the trace's eye passes; both runs after the fix had the headset in standby at 10 Hz, so that's a pass time, not a 90 Hz figure | `line_p8_4x.png`, `treefoot_p8_4x.png` (p6 against p8) |
 
 The frozen path is off by default now (`SM3DL_VR_FROZEN=1` brings it back for comparison). With everything in the drawn area awake, a clipped actor is past the fade and isn't drawn, so there's nothing left to freeze, and the cache's own costs (the span bookkeeping, the checks, the second copy of each cached triangle) go with it. The code is still there behind the switch; the draw walk's camera, which the replay needs for every draw's way back to world space, is recorded either way now (it used to be the cache's).
+
+### Wider, and courses with no sky (2026-11-25)
+
+After wearing it the user said 1-2 had no edge fade, and asked for a wider play area for more draw distance.
+
+1-2 starts in stone halls: no sky dome, no backdrop. Its dumps log `0 sky` draws, and the eye pass only turned the fade on when the frame had a sky to fade into, so the perf lines said `faded=0` and what showed at the edge was the hexagon's hard cut, the side walls and the dark block under the floor sliced off on straight lines (run `b1`). The fade now runs whenever the play area does. With no dome, the picture it fades into is just the sky fill, the average of the game's own top row, which in 1-2 is the dark blue of the walls. That's already what the eye shows around the level there, so the level fades into its own surroundings, and there's no gradient for a flat colour to band against. I didn't add a separate colour for interiors: the fill follows the game's view, so a course that goes from halls to open sky gets the dome as soon as one is drawn. Only 1-1 and 1-2 are open in the save I had, so World 1's castle isn't checked; 1-2 is the no-sky case.
+
+The radius, measured in 1-1 with the same route and forced window at three sizes (runs `r50`, `r70`, `r90` of 521fec9, size set with `SM3DL_VR_VIEW_RADIUS` and `SM3DL_VR_FADE_WIDTH`):
+
+| view_radius, fade_width | Gone by | Wake radius | GPU per eye standing | GPU per eye running | Command thread standing | Command thread running | Logic |
+|---|---|---|---|---|---|---|---|
+| 0.5 m, 0.2 m | 0.7 m | 3,400 units | 2.97 ms | 3.54 ms | 468 to 487 ms/s (5.9 M vertices/s) | 478 to 540 (6.5 M) | 29.9 |
+| 0.7 m, 0.25 m | 0.95 m | 4,400 | 3.18 ms | 3.57 ms | 543 to 559 (6.8 M) | 569 to 604 (7.4 M) | 29.9 |
+| 0.9 m, 0.3 m | 1.2 m | 5,400 | 3.20 ms | 3.58 ms | 630 to 643 (7.9 M) | 648 to 720 (9.1 M) | 29.9 |
+
+GPU per eye is the level, the fade and the quarter-size sky picture, all the eye's passes, from the trace. The headset was in standby at about 10 Hz in every run (vrserver.txt logged standby the whole time), so these are pass times at standby clocks, not 90 Hz figures, and none of the runs could show eyes at 90 or missed frames. They're higher than the earlier tables' numbers because those took the median eye pass (the level alone); the same figure here is 2.05 ms standing at 0.5.
+
+The GPU hardly cares about the radius: what's added is small and far out in each eye. The command thread does. Every woken actor is drawn by the game and shaded on the CPU, and the wake radius grows with the outer fade radius, so 0.9 m puts it at 720 ms/s running towards the first bridge, against 540 at 0.5. Logic held 29.9 at all three. I took 0.7 m with a 0.25 m fade: 40% more radius and twice the area in full, and it keeps the command thread at about the 600 ms/s it already reached near the bridge at the old size, where 0.9 leaves too little for a busier course. A projection to 90 Hz from the standby pass times (eye work times 90 plus the game's own passes as measured) gives 20% of the GPU free running at 0.5 and at 0.7 alike, and 19% at 0.9; the real 90 Hz run at 0.5 (7152eae) had 37 to 40% free, so standby clocks make the projection pessimistic, and the radius doesn't change it either way.
+
+At the new default with no overrides (3efa3ec, runs `f1` in 1-1 and `f2` in 1-2): 1-1 per eye 2.98 ms standing and 3.51 running, command thread 548 to 554 ms/s standing and 561 to 597 running, logic 29.9, standby again. 1-2 fades in both eyes (`faded` about 190 per 10 s against 0 before) at 2.26 ms per eye. Dumps: 1-2 before and after in `b1` and `a1` (yaw 0, lean, above, plus and minus 30, and further along in `later`), and the new default in `f1` (yaw 0, plus and minus 30, lean, above, running) and `f2`.
 
 ### Shadows in the eyes (2026-11-25)
 
@@ -501,8 +521,8 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | table_distance | 0.7 | metres from the head to the play area's centre (0.6 before 2026-11-25) |
 | table_height | -0.5 | metres from the head to the table top (the ground Mario's been on) |
 | table_scale | 0.25 | metres per 1000 game units |
-| view_radius | 0.5 | metres from the centre the level is drawn in full (2,000 units) |
-| fade_width | 0.2 | metres it fades into the sky over, past view_radius and the two below |
+| view_radius | 0.7 | metres from the centre the level is drawn in full (2,800 units; 0.5 before the widening on 2026-11-25) |
+| fade_width | 0.25 | metres it fades into the sky (or the course's background colour) over, past view_radius and the two below (0.2 before) |
 | view_below | 0.6 | metres under the table top before the level starts to fade |
 | view_above | 0.4 | metres over the table top before it starts to fade |
 | view_fade | 1 | 1 fades the level out past those, 0 draws all of it (diagnostics) |
