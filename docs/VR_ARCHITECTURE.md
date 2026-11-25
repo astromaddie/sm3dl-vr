@@ -389,7 +389,7 @@ How the fade is done, and why this way. One fullscreen pass per eye after the le
 - My first version redrew the sky draws over the level with the destination alpha as the blend factor. The sky is three draws, a dome and two blended cloud layers, and redrawn that way each layer replaced the one under it instead of compositing, so the sky behind the fade turned pale yellow (run `p2`). The sky picture replaced it.
 - The grass rims along every ledge and the tree's foliage are blended draws that don't write depth. Where one hangs out over the sky, the depth under it is the sky's, so the fade left it at full colour: a one-pixel green line along a faded ledge and a few specks by the tree's foot. Those draws go once more at the end of the eye's pass (2026-11-25), with colour writes off and a depth write on, through a copy of each one's own pipeline key and its usual depth test, so the fade sees their depth. Draws wholly inside `view_radius` less 5 cm are skipped. Their clear parts write depth too, which over the sky only fades sky into sky. A first try drew them into a separate depth-only target with a new empty fragment shader (`p5`), and every blended draw in the game came out with its alpha wrong, the flat screen included, from the moment the eyes started drawing in the course. The build was fine (same sources, same shaders, same configure as the clean run), so it was something at runtime about that extra pass that I didn't pin down. The version that shipped adds no shader, target or pass.
 
-The HUD stays where the fade can't reach it: its groups sit over the far side with their outer corners 2 cm inside `view_radius` (0.375 m past the centre at the defaults, `hud_distance` adds to that), at `hud_height` over the top. They're drawn in the eye's own pass and depth-test against the level as before, and the fade pass sees their depth inside the full radius, so it leaves them alone.
+The HUD stayed where the fade couldn't reach it: its groups sat over the far side with their outer corners 2 cm inside `view_radius`, depth-tested against the level. Since 2026-11-25 it floats in front of the level instead and doesn't depend on the play area at all ("The HUD in front", below).
 
 The height follows the ground (`table_transform`). The anchor's height was the camera's target smoothed over 1.2 s, and the table cut the level 0.15 m below it, so up on the step walls at the start of 1-1 the ground below Mario was cut away. Now the anchor's height is the lowest the target has been over the last 2 s, eased in over 1.5 s. A jump is up and down well inside 2 s, so the world doesn't bob; climbing onto a wall or a lift moves it down slowly once Mario has stayed up there, and a drop moves it at once. In 1-1 the game's camera target doesn't even rise with a plain jump (the dumps' `target height` stays at -1000 through a burst of six jumps), so the envelope mostly matters for walls, lifts and slopes. With no floor cut the ground below Mario is always there anyway; the envelope keeps it from sliding around.
 
@@ -485,12 +485,38 @@ What was wrong before 2026-11-25. The first build's groups took the lower screen
 
 Evidence: run `h2` of 1843f31, the atlas (`yaw0_hud.png`) and the HUD cropped from every eye dump at full resolution (`crops/`). A dump line gives the crops and whether the strip was in (`[vr-dump] <name>: hud strip 1, coins crop ...`).
 
+Where it sat until 2026-11-25 (it's in front of the level now, next section):
+
 - 1.25 mm per 3DS pixel (`hud_scale` 1). The counters' digits are about 17 pixels tall, 21 mm, about 1.1 degrees from the seat, and a line of the counter is about 2.2 degrees. The floor I aimed for was 0.5 degrees a line.
 - The groups' top edges sit 0.14 m above the table top (`hud_height`), 0.03 m behind the far edge (`hud_distance`), so they're at the far edge's depth and don't fight the stereo. Each group turns about world up to face the head and leans back to face it (about 20 degrees at the default table). From the seat their lower edge is about 3 degrees above the far edge, clear of the table top; only scenery taller than about 14 cm right at the far edge sits behind them.
 - The groups go with the table (its distance, height and size), not with the head. The level near the far edge still depth-tests against them.
 - The quads are drawn with the panel pipeline after the table, with no backing (`min_alpha` 0).
 
 `hud_mode=monitor` brings back the old monitor and `hud_mode=off` shows none. Menus, the pause and the course map stay on the flat panels.
+
+### The HUD in front (2026-11-25)
+
+After wearing the play area the user said the HUD "should be seen between you and the play space, not behind it, because it gets frequently covered that way", that it "has clipped background elements that should be made transparent", and that there was no way to use the reserve item.
+
+Where it is now (`vr_xr.cpp`, render_eyes, and `vr_live_eye` in `src/vr_live_gpu.inc`):
+
+- The groups float 0.6 m from the recentred head (`hud_range`) with their top edges 12 degrees below straight ahead (`hud_pitch`), so about 0.13 m below eye height and 0.59 m out. In the room that's above the near half of the play area; from the seat it's over the sky past the far side. For comparison, the far edge of the full radius is 22.6 degrees down, the fade's outer edge 19.7 and Mario at the centre 35.5. The groups reach 2.5 to 4.6 degrees below their top edge (the coins with the lives under them is the tallest).
+- They're laid out by angle: the outer edges 15.5 degrees either side, each group turned to face the head as before. `hud_scale` 1 is 1.1 mrad per 3DS pixel, the size they had from the seat over the far edge (0.66 mm a pixel at 0.6 m). Nothing about them depends on `view_radius`, `table_distance` or `table_height` any more, so a wider or moved play area leaves them where they are.
+- They're drawn last, in the fade's own pass, with no depth test (a copy of the panel pipeline without a depth target). The level can't cover them and the fade can't touch them. They're nearer than anything they cover, so the stereo agrees with the overlap. It adds no pass.
+- Lean right up to them and they fade out, from 0.3 m to 0.18 m between the eye and a group, so they never fill your view. The lean dump (0.15 m in, 0.08 m down) is about 0.44 m away, so it's untouched.
+
+The reserve slot was the clipped background. With an item in the box, the strip's slot is copied from the lower screen's finished picture (so the model keeps its depth and animation) inside a radius of 65 lower-screen pixels. That's an opaque disc of the lower screen's white backdrop, and the slot's ring runs out to about 72 (the grey edge at 66 to 72 in a flat screenshot), so the cut went through the ring. With the floating HUD on, the copy takes a radius of 74 now, the whole ring, and keys out the backdrop: a pixel whose channels are all above about 0.9 and within about 0.05 of each other goes transparent, on a soft ramp and premultiplied, so only the rim and the item stay. The flat widescreen layout keeps its disc. `SM3DL_VR_SLOT_TEST=1` copies the empty slot through the key too, which is how I checked it without an item in the box. A white patch on an item bright enough to match the backdrop would go clear with it; the slot is about 2 degrees across in the HUD, so I don't expect it to show. The rest of the groups had nothing cut off: the counters and the strip's sprites are already transparent around them (`*_hud.png`).
+
+The reserve item button. D-pad Up was bound on the Frame profile (the runtime accepted all 20 bindings, D-pad included) and the tap path works in the headset build: 24 `pad-up` presses a run found the slot ready every time, before and after, and the press goes through the same `ReserveTap` as the flat port's D-pad Up, a touch on the slot for 110 ms. I didn't find anything broken there. It's just awkward, the left thumb has to leave the stick. The right bumper uses the reserve item now, with a 25 ms tick on the right hand. The 3DS game has no ZR, so nothing's lost, and D-pad Up still works.
+
+| Test (Frame, 1-1, forced render; `b1` is 851acbb, `a2` is 0ece20b with `SM3DL_VR_SLOT_TEST=1`) | Result | Evidence |
+|---|---|---|
+| Covered | Before, the yellow block near the far side covers the timer in `run` and `after`. After, nothing covers any group in any dump: they sit over the sky above the level's far side | `runs/b1/sheet_crops.png` against `runs/a2/sheet_crops.png` |
+| Both eyes, yaw 0 and plus or minus 30 | All three groups whole and on the same row in both eyes, the right eye's about 116 pixels left of the left's (they're at 0.6 m, the level further) | `a2/crops/*_hud.png`, `yaw0_eye1_hud_box2.png` |
+| Lean and above | Leaning in, the groups are at the top of the view, clear of Mario. From straight above they're edge-on and nothing of the level is hidden | `a2/lean_above_b1_a2.png` |
+| The reserve slot's key | The empty slot copied through the key: no disc of backdrop, the ring whole out to its edge. Its white body and the caption go clear with the backdrop, as they would; a filled slot's rim is gold | `a2/slot_both.png` (b1 on top) |
+| Reserve tap | `pad-up` 24 of 24 ready in both runs. The new binding: the Frame profile took all 20 suggestions (bumpers included). Nobody pressed the bumper, and I couldn't get an item into the box, so the drop itself is for the wear test | `vr-lines.txt` |
+| Cost | Fade pass, where the HUD now draws: 0.20 to 0.22 ms standing, 0.22 to 0.24 running. The level pass, which lost the HUD's quads, went from 2.48 to 2.61 and 2.71 to 2.93 between the two runs, which I read as run-to-run spread. Per eye 2.68 to 2.84 ms standing, 2.92 to 3.16 running. Both runs had the headset in standby at about 9 Hz, so these are pass times, not 90 Hz figures. Logic held 29.9 updates a second | `trace-*.json.gz` |
 
 ### Keys and defaults
 
@@ -513,10 +539,11 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | game_frames | 30 | guest frames drawn a second while the headset is on (30 or 60) |
 | snap_angle | 30 | degrees per table snap turn |
 | move_relative | 1 | 1: the left stick moves Mario relative to where you stand (from your head toward the play area's centre, or your facing when you lean over the middle); 0: relative to the game camera, as on the 3DS. Added 2026-11-25 |
-| hud_mode | floating | floating: the course HUD over the far edge; monitor: the whole top screen on a small monitor there; off |
-| hud_height | 0.14 | metres from the table top to the HUD's top edge |
-| hud_distance | 0 | metres further out than its place over the far side (0: its outer corners just inside view_radius, where the fade can't reach) |
-| hud_scale | 1.0 | 1 is 1.25 mm per 3DS pixel |
+| hud_mode | floating | floating: the course HUD in front of the play area; monitor: the whole top screen on a small monitor on its far side; off |
+| hud_range | 0.6 | metres from the recentred head to the floating HUD. Added 2026-11-25 |
+| hud_pitch | 12 | degrees below straight ahead to the HUD's top edge. Added 2026-11-25 |
+| hud_scale | 1.0 | 1 is 1.1 mrad per 3DS pixel (0.66 mm at hud_range 0.6), the counters' digits about 1.1 degrees tall |
+| (retired) | | hud_height and hud_distance went on 2026-11-25 when the HUD moved in front; an old vr.ini that still has them is fine, they're ignored |
 
 ### Controls
 
@@ -527,7 +554,8 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | X, Y | Y, X (run and grab) |
 | Left trigger | L (crouch) |
 | Right trigger or right grip | R (crouch) |
-| Left and right bumpers | ZL, ZR |
+| Left bumper | ZL |
+| Right bumper | Reserve item, with a short tick (2026-11-25; the 3DS game has no ZR) |
 | Menu | Start |
 | View, short press | Select |
 | View, hold 1 s | Recentre |
@@ -549,4 +577,5 @@ Seated, about 10 minutes in 1-1 (2026-11-25, the play area):
 5. Watch the enemies and coins near the fade: the Goombas should walk and the coins in the stream drift. Nothing on the table should stand still in a pose and then jump when you get near.
 6. Play the first half of 1-1. Note anything that pops, flickers or behaves oddly now that enemies wake earlier (a Goomba walking off somewhere strange, a lift out of step), and anything tall that comes up too close to your face near the front.
 7. Try the left grip with the right stick for scale and height, and snap turns. Say whether the drawn area feels big enough and the fade wide enough (`view_radius`, `fade_width` in `vr.ini`; a bigger scale wakes things further out too).
-8. Check the HUD over the far side: coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Pick up a few coins and a power-up you can keep in reserve, and say whether the numbers read at a glance from the seat, whether the groups sit at the right height and distance, and whether they get in the way of the level near the far edge (`hud_height`, `hud_distance` and `hud_scale` in `vr.ini`).
+8. Check the HUD (2026-11-25): it floats in front of the play area, above its far side from the seat, with coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Nothing in the level should ever cover it. Lean in over the play area and it should stay clear of Mario. Say whether the numbers read at a glance and whether it sits at a comfortable height and distance (`hud_range`, `hud_pitch` and `hud_scale` in `vr.ini`).
+9. Get a power-up into the reserve box, then press the right bumper: you should feel a tick and the item should drop. The slot should show just its rim and the item, no white disc.
