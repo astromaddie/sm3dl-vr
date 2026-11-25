@@ -315,6 +315,33 @@ At 30 game frames the big core takes the command lists from about 555 to about 4
 
 Same results: logic with the 622-tick script (`SM3DL_VR_SCRIPT`, state log per tick) on 0fc50d5 against 46e8206 is identical on ticks 0 to 448 and 506 to 621; 449 to 505 are the respawn that comes out one of two ways from run to run, as before. On the Frame with 0fc50d5, `--verify-shader-jit 100000 7` compiled 51,059 programs and compared 408,472 vertices with no differences, and `SM3DL_VERIFY_VERTEX=1` from boot through the opening, the World 1 map and into 1-1 with the script found none. Placement doesn't touch what's computed, only where.
 
+## Speed path: slow motion with the eyes at 90 Hz (2026-11-25)
+
+Wearing 1938253 at 90 Hz, 1-1 ran normally at first, then for about 40 s after it started it ran at 55 to 75% speed (556, 335, 449, 414 and 561 top frames per 10 s against 599). The eyes held 90 the whole time. In those windows the eye thread's `wait` (xrWaitFrame) fell from about 7 ms to 0.4 to 4 ms, but its CPU per frame only went from about 3 to 3.5 ms. So about 6 ms of every 11.1 ms frame went into the runtime's calls. xrBeginFrame, xrEndFrame and the swapchain acquire and release run under SDL's submit lock, because the runtime uses SDL's queue. While the eye thread holds it, nothing else can submit, and the game's list ends wait.
+
+No earlier run had the eyes' real 90 Hz load while logic was measured: forced-render runs get the headset's standby at about 10 Hz. `SM3DL_VR_FORCE_HZ=90` paces the eye pass from our own clock in forced standby, the same recording and submits into textures of their own (2 s of passes after each standby frame, about 86 Hz). `SM3DL_VR_FORCE_HZ_FILE` switches it with a file. It doesn't have the compositor's GPU work or the runtime's waits, so it's a floor for the worn load, not the same thing. The headset thread is called `xr-eyes` now.
+
+What that showed in 1-1 with the user's table settings (runs r1 to r3, big core and motion blend on unless noted):
+
+| Window | Eyes | Eye draws per frame | Logic/s | Commands cpu ms/s | Game submit ms/s | GPU busy |
+|---|---|---|---|---|---|---|
+| Start, standby eyes | 9.4 | 250 | 29.9 | 356 | 1.9 | |
+| Start, paced 66 Hz | 66 | 250 | 29.9 | 366 | 1.9 | 59% |
+| A few steps in, paced | 86 | 270 | 29.9 | 363 | 1.9 | 70% |
+| Same, big core off | 86 | 270 | 29.9 | 427 | 4.0 | 70% |
+| Same, blend off | 86 | 270 | 29.9 | 360 | 1.9 | 69% |
+| Running, paced | 86 | 375 | 29.9 | 405 | 2.0 | 72% |
+| Further in, paced, runtime-like wait under the lock | 86 | 380 | 29.5 to 29.7 | 405 to 409 | 17 to 29 | |
+| Same, with the fix | 86 | 380 | 29.9 | 408 to 412 | 1.9 | |
+
+The CPU isn't short: the whole process uses about 1.3 of its 5 cores with the eyes paced, and the eye thread about 160 ms a second (about 2 ms a frame). The GPU is: the eyes alone take about 6.5 ms of GPU a frame at this spot (the main eye pass is 2.96 ms per eye, 9 bins of 576 by 576), 70% busy before the compositor's own work. The user's heavy view had about twice the eye draws (500 to 650 a frame), so there the GPU was full, and the runtime waits for it inside those calls. I can't see which call it is without the headset on, so `[vr-perf]` now times them: `q_wait` (waiting for the lock), `q_hold=begin/end/acquire/release` (holding it, ms per eye frame), `swait` (swapchain image waits) and `gwait` (the fix's wait).
+
+To check the mechanism I made the paced passes wait for the pass before them while holding the lock (`SM3DL_VR_FORCE_RUNTIME_FILE`). At about 0.9 ms held per frame, the game's submits went from 2 to 17 to 29 ms a second and logic lost a few percent. The worn windows held it about 6 ms a frame.
+
+The fix: the eye thread takes a fence on its submit and waits for it before the next xrBeginFrame, outside the lock. If the runtime is waiting for our last frame's GPU work, it's already done by the time we call in. With the runtime-like wait on, that took the game's submits back to 1.9 ms a second and logic to 29.9, with 0 missed frames. The eye thread waits 0.5 to 1.1 ms a frame there instead. `SM3DL_VR_EYE_FENCE=0` turns it off; `SM3DL_VR_EYE_FENCE_FILE` switches it with a file in diagnostic runs. Eye dumps after the fix are the same 1-1 picture in both eyes (r3 `yaw0`, `lean`).
+
+What's left here: if the runtime waits on the compositor rather than on our work, the fence won't cover it, and `q_hold` in a worn run will show it. The eye pass itself is the GPU's biggest cost. The game's course HUD target (160 by 1176) also takes about 1.4 ms of GPU on every game frame, about 100 ms a second, which is a lot for what it draws.
+
 ## What's left on the speed path
 
 - The GPU has room now in the flat game (about 120 to 140 ms a second of 1,000 in 1-1). The per-eye replay is the next GPU cost (VR_ARCHITECTURE.md section 10).
