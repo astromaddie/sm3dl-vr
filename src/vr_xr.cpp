@@ -414,7 +414,7 @@ struct Host {
     bool force = false, forcing = false;
     // SM3DL_VR_FORCE_HZ (diagnostic): eye passes paced from our own clock in forced standby
     // (with SM3DL_VR_FORCE_HZ_FILE, only while that file exists)
-    double force_hz = 0, phantom_next = 0, last_waited = 0;
+    double force_hz = 0, phantom_next = 0;
     std::string force_hz_file;
     bool hz_on = true;
     SDL_GPUTexture *phantom[2] = {};
@@ -1620,15 +1620,15 @@ void loop() {
         ei.layerCount = submit ? 1 : 0;
         ei.layers = submit ? layers : nullptr;
         with_queue(Q_END, [&] { ok(xrEndFrame(xr.session, &ei), "xrEndFrame"); });
-        // SM3DL_VR_FORCE_HZ (diagnostic): in forced standby the runtime paces at about 10 Hz, so the
-        // eye passes in between are paced from our own clock at that rate, the same recording and
-        // submits into textures of their own. The eye thread's CPU and GPU load is then the worn
-        // one's (less the compositor). A pass that starts a whole frame late counts as missed.
+        // SM3DL_VR_FORCE_HZ (diagnostic): in forced standby xrWaitFrame blocks about 100 ms a call,
+        // so after each real frame come 2 s of eye passes paced from our own clock at that rate, the
+        // same recording and submits into textures of their own. The eye thread's CPU and GPU load
+        // is then the worn one's (less the compositor) but for the 0.1 s gap every 2 s. A pass that
+        // starts a whole frame late counts as missed.
         if (synthetic && xr.force_hz > 0 && xr.hz_on && xr.have_layer && !dump) {
             const double step = 1.0 / xr.force_hz;
-            const double period = xr.last_waited > 0 ? std::clamp(t_waited - xr.last_waited, step, 0.25) : 0.1;
-            const long extra = std::lround(period / step) - 1;
-            xr.phantom_next = t_waited;
+            const long extra = std::lround(2.0 / step);
+            xr.phantom_next = now_s() - step;
             for (long k = 0; k < extra; k++) {
                 if (!xr.phantom[0])
                     for (auto &p : xr.phantom) p = pica::gpu::vr_live_make_target(xr.w, xr.h, false);
@@ -1644,7 +1644,6 @@ void loop() {
                 xr.perf_display++;
             }
         }
-        xr.last_waited = t_waited;
         xr.perf_display++;
         xr.sum_wait += t_waited - t_start;
         xr.sum_frame_cpu += thread_s() - cpu0;
