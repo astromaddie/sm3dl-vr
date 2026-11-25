@@ -14,6 +14,8 @@ struct VSIn {
     [[vk::location(3)]] float4 tc2w : TEXCOORD3;
     [[vk::location(4)]] float4 quat : TEXCOORD4;
     [[vk::location(5)]] float4 view : TEXCOORD5;
+    // the same vertex in the frame before (second vertex buffer; the eye's motion blend)
+    [[vk::location(6)]] float4 prev : TEXCOORD6;
 };
 
 struct VSOut {
@@ -32,12 +34,18 @@ struct VSOut {
     float4 depth;     // x: scale, y: offset
     row_major float4x4 eye; // E, then the viewport refit the runtime applies
     float4 opts;      // x: 1 = fog from the source depth (headset eyes; see wdepth below)
+                      // y: how much of the frame before (0: this frame's vertex as it is)
     row_major float4x4 box; // the play area's hexagon: four of its sides, inside >= 0
     float4 floor_plane;     // its fifth side (the name is the old table's)
     float4 ceiling_plane;   // and its sixth
+    row_major float4x4 prev_m; // the frame before's captured clip space to this frame's: W^-1 W_prev
 };
 
 VSOut main(VSIn v) {
+    // Motion between game frames: the same vertex in the frame before, moved into this draw's
+    // captured clip space, and blended there. W takes both to world space with w 1, so this is a
+    // straight blend of the two world positions; everything below (eye, planes, fog) sees it.
+    if (opts.y > 0) v.pos = lerp(v.pos, mul(prev_m, v.prev), opts.y);
     float4 p = mul(eye, v.pos);
     VSOut o;
     float z = p.z * depth.x + depth.y * p.w;

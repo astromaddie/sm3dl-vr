@@ -94,6 +94,7 @@ struct Settings {
     int eye_size = 1728;         // pixels, square, clamped to the runtime's limit (next launch)
     int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
     int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
+    int motion_interp = 1;       // 1: scene motion blended between game frames at the display rate; 0: steps
     int snap_angle = 30;
     int move_relative = 1;       // 1: the left stick moves Mario relative to where you stand; 0: to the game camera
     int hud_mode = 0;            // 0 floating: the course HUD's groups between you and the play area;
@@ -115,7 +116,7 @@ std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
-                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "move_relative", "hud_mode", "hud_range",
+                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "motion_interp", "snap_angle", "move_relative", "hud_mode", "hud_range",
                       "hud_pitch", "hud_scale", "cutscenes", "cinema_distance",
                       "cinema_width", "cinema_separation"};
 
@@ -133,6 +134,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "eye_size") cfg.eye_size = std::clamp(int(f), 256, 4096);
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
     else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
+    else if (k == "motion_interp") cfg.motion_interp = f != 0;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
     else if (k == "move_relative") cfg.move_relative = int(f) ? 1 : 0;
     else if (k == "hud_mode") {
@@ -162,6 +164,7 @@ std::string get_key(const std::string &k) {
     else if (k == "eye_size") std::snprintf(b, sizeof b, "%d", cfg.eye_size);
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
     else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
+    else if (k == "motion_interp") std::snprintf(b, sizeof b, "%d", cfg.motion_interp);
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
     else if (k == "move_relative") std::snprintf(b, sizeof b, "%d", cfg.move_relative);
     else if (k == "hud_mode") std::snprintf(b, sizeof b, "%s", HUD_MODES[cfg.hud_mode]);
@@ -1052,6 +1055,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     // each frame, so a desktop layout change can't turn the strip off
     pica::gpu::vr_live_hud(cfg.hud_mode == 0, cfg.hud_mode == 0 && xr.course);
     pica::gpu::vr_live_theatre_on(xr.theatre);
+    pica::gpu::vr_live_motion(cfg.motion_interp != 0);
     const pica::gpu::VrLiveInfo info = pica::gpu::vr_live_begin(cmd);
     // A 3D frame is one with the table's world draws; anything else (menus, the pause) goes on a
     // flat panel in front of you. A 3D frame is play (the table) or not (the theatre): the game's

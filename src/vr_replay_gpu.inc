@@ -191,8 +191,9 @@ SDL_GPUGraphicsPipeline *replay_pipeline(const PipelineKey &k, uint32_t cull, in
         vs_replay = make_shader(sm3dl_vr_replay, sizeof sm3dl_vr_replay, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     SDL_GPUVertexBufferDescription vb{};
     vb.slot = 0, vb.pitch = sizeof(GpuVertex), vb.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-    SDL_GPUVertexAttribute attrs[6];
+    SDL_GPUVertexAttribute attrs[7];
     for (uint32_t i = 0; i < 6; i++) attrs[i] = {i, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, i * 16};
+    attrs[6] = {6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 0}; // the motion blend's input (unused here)
     SDL_GPUColorTargetDescription color{};
     color.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     auto &b = color.blend_state;
@@ -209,7 +210,7 @@ SDL_GPUGraphicsPipeline *replay_pipeline(const PipelineKey &k, uint32_t cull, in
     info.vertex_input_state.vertex_buffer_descriptions = &vb;
     info.vertex_input_state.num_vertex_buffers = 1;
     info.vertex_input_state.vertex_attributes = attrs;
-    info.vertex_input_state.num_vertex_attributes = 6;
+    info.vertex_input_state.num_vertex_attributes = 7;
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     if (cull == 1 || cull == 2) {

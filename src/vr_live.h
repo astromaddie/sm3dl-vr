@@ -27,6 +27,7 @@ struct VrLiveInfo {
     // where the top screen's corner counters are in it (coins left, timer right): x, y, w, h in
     // 3DS pixels of the upright top screen, w 0 when the counter isn't drawn
     float hud_left[4] = {}, hud_right[4] = {};
+    float motion = 0; // the motion blend: how much of the frame before it shows (0 none)
 };
 
 inline constexpr int HUD_SCALE = 3;
@@ -81,6 +82,8 @@ std::vector<int> vr_live_translucent();
 void vr_live_end();
 // the theatre: set before vr_live_begin while it shows (the game's 2D draws then get eye pipelines)
 void vr_live_theatre_on(bool on);
+// the motion blend between game frames (motion_interp): set before vr_live_begin
+void vr_live_motion(bool on);
 // one eye's picture of the newest frame for the theatre screen (upright, w x h): the game's own
 // view from an eye `eye` (-1 left, +1 right, 0 centre) of a pair whose pictures meet at `zero` game
 // units in front of the game camera and are 2 sep (NDC) apart far away. False: no frame yet.
