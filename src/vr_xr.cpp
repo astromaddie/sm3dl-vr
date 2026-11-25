@@ -1274,7 +1274,10 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             int(info.hud_strip), double(info.hud_left[0]), double(info.hud_left[1]), double(info.hud_left[2]),
             double(info.hud_left[3]), double(info.hud_right[0]), double(info.hud_right[1]), double(info.hud_right[2]),
             double(info.hud_right[3]));
+        // SM3DL_VR_DESCRIBE=<dump name> (diagnostics): the draw list again at that dump
+        static const char *describe_at = std::getenv("SM3DL_VR_DESCRIBE");
         if (!xr.described) xr.described = true, pica::gpu::vr_live_describe();
+        else if (describe_at && !std::strcmp(describe_at, dump)) pica::gpu::vr_live_describe();
     }
     return true;
 }
