@@ -276,12 +276,47 @@ Going from 1x to 3x (9x the pixels) took the main passes from about 1.04 to 5.0 
 
 Same results: `--verify-shader-jit` under qemu (20,000 programs, 0 mismatches), the 8 ctest checks under qemu and on Windows.
 
+## Speed path: where the CPU goes in VR, and the big core (2026-11-25)
+
+The question was whether VR can draw the game's own 60 frames a second (`game_frames` 60) and keep 30 logic updates. So I measured the CPU per thread first. Threads have names now: guest threads are `g<entry address>`, the vertex lanes `lane1` to `lane4`, and SDL's thread that runs the game's main thread is `game`. The numbers come from `/proc/<pid>/task/*/stat` over 10 s windows plus `perf record -g` over 8 s, in 1-1 on the VR build with forced render (the headset in standby, so the eyes run at about 10 Hz, not 90). `SM3DL_VR_GAME_FRAMES_FILE` switches 30 and 60 game frames with a file, so both are measured standing at the same spot in one run.
+
+Which thread does what:
+
+- The command lists run on two guest threads that take turns under gsp's `gx_lock`: `game` (the main thread) and `g001073b8`. At 30 game frames `game` runs nearly all of them; at 60 they split about evenly.
+- A thread that runs a command list is blocked on it, and the game's logic waits for the lists. So the lists and the guest code form one serial chain. At 60 game frames standing: lists about 880 ms a second (790 inside the list, 90 in the end-of-list flush) and about 100 to 200 ms of guest code. The recompiled game code itself is only about 15% of the `game` thread (about 100 ms a second at 30 game frames, about 1.7 ms a dispatch).
+- The lanes aren't the limit. All the threads together use about 1.4 cores at 30 and 1.9 at 60 out of the 5 Steam gives the game, and about 40% of the lanes' samples are their 50 us spin.
+
+So the chain on the list threads limits logic at 60, and most of it is command lists: shading the thread's own share and the small draws, assembly, and the per-draw setup.
+
+The Frame's cores aren't equal. Steam gives the game cpu3-7: four Cortex-A720s (`cpu_capacity` 855 and 803) and one Cortex-X4, cpu7 (1024). The lists landed wherever the scheduler put them, and the spinning lanes sat on the X4 as often as anything. Now a thread running a command list is held on the core with the highest capacity (when one is alone at the top) and the lanes stay off it (`src/sm3dl_big_core.h`, `pica_big_core` in `tools/frame_speed.py`). It's on by default; `SM3DL_BIG_CORE=0` turns it off and `SM3DL_BIG_CORE_FILE` switches it with a file for diagnostic runs. On other machines with no single biggest core it does nothing.
+
+Per thread, CPU ms a second (`game` + `g001073b8` are the list threads), 1-1, same route and spots:
+
+| Build, window | game | g001073b8 | lanes | Dispatches/s | Logic updates/s | Commands ms/s |
+|---|---|---|---|---|---|---|
+| Before (1d605a3), 30, standing | 670 | 91 | 529 | 59.8 | 29.9 | 553 to 559 |
+| Before, 30, running | 653 | 91 | 515 | 59.8 | 29.9 | 486 to 590 |
+| Before, 60, standing | 481 | 492 | 768 | 45.1 to 46.3 | 22.5 to 23.1 | 784 to 787 |
+| Before, 60, running | 482 | 495 | 759 | 41.9 to 46.5 | 20.9 to 23.1 | 784 to 785 |
+| Big core off (same run as on), 30, standing | 660 | 91 | 534 | 59.8 | 29.9 | 552 to 559 |
+| Big core on, 30, standing | 560 | 76 | 521 | 59.8 | 29.9 | 453 |
+| Big core off, 60, standing | 480 | 496 | 784 | 46.3 | 23.1 | 790 |
+| Big core on, 60, standing | 478 | 475 | 883 | 52.0 to 53.6 | 26.1 to 26.7 | 766 to 773 |
+| Big core on, 60, running | 486 | 480 | 856 | 48.5 to 53.0 | 24.1 to 26.5 | 766 to 774 |
+| Big core on, 30, running back | 564 | 75 | 509 | 59.8 | 29.9 | 399 to 489 |
+
+The off and on rows come from one run of c39802e, switched with the file. In that run the first list ran with the file absent, so the lanes were counted from all five cores. Without the file the first list already has the big core alone when the first draw counts the lanes, and the game got one lane: no parallel shading at all, the `game` thread at about 690 ms a second at 30 game frames and 42 dispatches a second at 60 (a run of 0fc50d5). The lanes are counted from the process's cores now, and the shader variant builder, which also starts inside a list, takes its cores back off the big core (0834ab5). That's the same placement as the "on" rows. That build also had the game code at -O2, which I tried first and took back out: the game code is too small a part of the chain to show (60 game frames standing stayed at 46.3 dispatches, and the `game` thread at 30 went from 670 to 660 ms a second, inside the noise).
+
+At 30 game frames the big core takes the command lists from about 555 to about 455 ms a second standing, so there's more room at the 30 we ship. At 60 it takes logic from 23 to about 26.5 updates a second standing and 24 to 26.5 running. That isn't enough: a dispatch at 60 is 16.7 ms, and the chain is still about 19 ms (lists about 16, guest code about 3). The lists would have to get about 15% shorter again. The biggest piece left that isn't shading is assembly at about 165 to 185 ms a second at 60, and about half of that is the VR capture's per-triangle copy (`vrl_triangle`, `vr_raw_triangle`, `vr_cache_triangle`, about 80 ms a second on the list threads at 60). The rest is `gpu::triangle` (culling and the vertex copy, about 110 ms). Doing both per chunk on the lanes, as the shading already is, is the next step; it means the live capture taking its triangles per chunk too, so it belongs with the capture queue's owner.
+
+Same results: logic with the 622-tick script (`SM3DL_VR_SCRIPT`, state log per tick) on 0fc50d5 against 46e8206 is identical on ticks 0 to 448 and 506 to 621; 449 to 505 are the respawn that comes out one of two ways from run to run, as before. On the Frame with 0fc50d5, `--verify-shader-jit 100000 7` compiled 51,059 programs and compared 408,472 vertices with no differences, and `SM3DL_VERIFY_VERTEX=1` from boot through the opening, the World 1 map and into 1-1 with the script found none. Placement doesn't touch what's computed, only where.
+
 ## What's left on the speed path
 
 - The GPU has room now in the flat game (about 120 to 140 ms a second of 1,000 in 1-1). The per-eye replay is the next GPU cost (VR_ARCHITECTURE.md section 10).
 - Variant build time: 95 ms each on Turnip. Mesa's disk cache hides it after the first run; a smaller template (fewer unrolled lights) would cut it too.
-- Assembly and triangle setup, 84 to 94 ms a second on the command thread after shading. It could run per chunk on the lanes for list draws.
-- The 2,300 to 2,900 interpreted draws a second on one command thread: find which flow construct they use.
+- Assembly and triangle setup, 84 to 94 ms a second on the command thread after shading in the flat game, and 165 to 185 at 60 game frames in VR with the capture's copy in it (2026-11-25, above). It could run per chunk on the lanes for list draws.
+- The 2,300 to 2,900 interpreted draws a second on one command thread: find which flow construct they use. In VR at 30 game frames the `jit:` lines put them on the quieter of the two list threads (about 1,700 compiled and 2,100 interpreted draws a second against 11,700 and none), and `run_shader` is under 0.5% of samples, so they're not worth chasing yet.
 - The VR replay builds its variant pipelines in place (they use their own vertex stage), so a new setup in the replay still stalls. Same worker thread when the replay runs on the Frame.
 
 ## What an AArch64 speed path needed (before the JIT)

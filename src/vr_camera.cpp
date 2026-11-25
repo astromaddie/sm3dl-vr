@@ -1027,11 +1027,30 @@ std::mutex frames_lock;
 bool skipping = false;
 uint64_t frames_drawn = 0, frames_skipped = 0;
 auto frames_since = std::chrono::steady_clock::now();
+
+// SM3DL_VR_GAME_FRAMES_FILE (diagnostic runs): while that file exists the game draws 60 frames a
+// second, so one run can measure 30 and 60 in the same place. Looked at twice a second.
+int game_frames() {
+    static const char *path = std::getenv("SM3DL_VR_GAME_FRAMES_FILE");
+    const int set = xr_game_frames();
+    if (!path || set != 30) return set;
+    static std::atomic<int64_t> checked{0};
+    static std::atomic<bool> present{false};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - checked.load(std::memory_order_relaxed) > 500) {
+        checked.store(now, std::memory_order_relaxed);
+        std::error_code ec;
+        const bool on = std::filesystem::exists(path, ec);
+        if (on != present.exchange(on)) LOG("vr: game frames %d (%s)", on ? 60 : 30, path);
+    }
+    return present.load(std::memory_order_relaxed) ? 60 : 30;
+}
 } // namespace
 
 // pica::run_command_list and the GSP's memory fill (tools/vr_runtime.py): leave this one out?
 bool skip_list() {
-    if (xr_game_frames() != 30) return false;
+    if (game_frames() != 30) return false;
     std::lock_guard lk(frames_lock);
     return skipping;
 }
@@ -1040,7 +1059,7 @@ bool skip_list() {
 void frame_transfer(uint32_t out_height) {
     if (out_height != 400) return;
     std::lock_guard lk(frames_lock);
-    if (xr_game_frames() != 30) {
+    if (game_frames() != 30) {
         skipping = false;
         return;
     }

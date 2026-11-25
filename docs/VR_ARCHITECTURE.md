@@ -510,6 +510,8 @@ How it was measured: the headset was in standby in every run, so the eyes ran at
 
 What's left: real 90 Hz numbers need the headset worn. The blend is linear, so a jump's top is a little flatter than the game's curve between two frames, which at 60 frames a second is under a unit. HUD, sky and the theatre aren't blended, and the cached frozen actors (`SM3DL_VR_FROZEN=1`) aren't either.
 
+2026-11-25: 60 again, after a CPU profile per thread (STEAM_FRAME.md, "Speed path: where the CPU goes in VR, and the big core"). The command lists and the game's own code form one serial chain on two guest threads, and that chain is what limits logic, not the vertex lanes. With the lists held on the Frame's Cortex-X4, 60 game frames in 1-1 went from 45 to 46 dispatches and 23 logic updates a second to 52 to 54 and 26 to 27 standing, and 48.5 to 53 and 24 to 26.5 running. Still short of 29.9, so `game_frames` stays 30. At 30 the same change takes the command lists from about 555 to about 455 ms a second standing, so there's more room for the play area. `SM3DL_VR_GAME_FRAMES_FILE` (diagnostic runs) switches to 60 while that file exists.
+
 ### The floating HUD (2026-11-24)
 
 The monitor was a poor stand-in for a HUD, so the course HUD now floats over the table's far edge as the game's own sprites, in small groups with no panel or frame behind them, like a scoreboard over a diorama.
