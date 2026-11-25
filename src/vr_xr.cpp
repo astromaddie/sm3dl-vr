@@ -94,6 +94,7 @@ struct Settings {
     int eye_rate = 0;            // 0: fresh eyes every display frame; 60: every other frame at 120 Hz
     int game_frames = 30;        // guest frames drawn a second while the headset is on (30 or 60)
     int snap_angle = 30;
+    int move_relative = 1;       // 1: the left stick moves Mario relative to where you stand; 0: to the game camera
     int hud_mode = 0;            // 0 floating: the course HUD's groups over the table's far edge;
                                  // 1 monitor: the whole top screen on a small monitor there; 2 off
     float hud_height = 0.14f;    // metres from the table top to the HUD's top edge
@@ -107,7 +108,7 @@ std::mutex cfg_lock;
 double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
-                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "hud_mode", "hud_height",
+                      "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "move_relative", "hud_mode", "hud_height",
                       "hud_distance", "hud_scale"};
 
 void set_key(const std::string &k, const std::string &v) {
@@ -125,6 +126,7 @@ void set_key(const std::string &k, const std::string &v) {
     else if (k == "eye_rate") cfg.eye_rate = int(f) == 60 ? 60 : 0;
     else if (k == "game_frames") cfg.game_frames = int(f) == 60 ? 60 : 30;
     else if (k == "snap_angle") cfg.snap_angle = std::clamp(int(f), 5, 90);
+    else if (k == "move_relative") cfg.move_relative = int(f) ? 1 : 0;
     else if (k == "hud_mode") {
         for (int m = 0; m < 3; m++)
             if (v.find(HUD_MODES[m]) != std::string::npos) cfg.hud_mode = m;
@@ -147,6 +149,7 @@ std::string get_key(const std::string &k) {
     else if (k == "eye_rate") std::snprintf(b, sizeof b, "%d", cfg.eye_rate);
     else if (k == "game_frames") std::snprintf(b, sizeof b, "%d", cfg.game_frames);
     else if (k == "snap_angle") std::snprintf(b, sizeof b, "%d", cfg.snap_angle);
+    else if (k == "move_relative") std::snprintf(b, sizeof b, "%d", cfg.move_relative);
     else if (k == "hud_mode") std::snprintf(b, sizeof b, "%s", HUD_MODES[cfg.hud_mode]);
     else if (k == "hud_height") std::snprintf(b, sizeof b, "%.3f", cfg.hud_height);
     else if (k == "hud_distance") std::snprintf(b, sizeof b, "%.3f", cfg.hud_distance);
@@ -389,6 +392,10 @@ struct Host {
     double view_down_at = -1, select_until = 0;
     bool view_recentred = false;
     double user_yaw = 0; // snap turns, radians
+    // the game camera's forward on the table, as a turn to the right of straight ahead (radians)
+    double cam_turn = 0;
+    // how far to turn the left stick so "up" points away from you across the table (radians)
+    std::atomic<double> stick_turn{0};
     bool recentre_pending = true;
     double focused_since = -1;
     // the table anchor, smoothed (world units, radians)
@@ -961,6 +968,8 @@ M4 table_transform(const pica::gpu::VrLiveInfo &info, double t, M4 *rotation) {
     }
     const double s = sc / 1000.0;
     M4 r = mul(rot_y(xr.user_yaw + yaw * kPi / 180), rot_y(xr.heading));
+    // r takes the camera's forward (heading `want`) to the turn want - heading - (snap turns + table_yaw)
+    xr.cam_turn = want - xr.heading - (xr.user_yaw + yaw * kPi / 180);
     if (rotation) *rotation = r;
     return mul(translate(0, height, -dist),
                mul(r, mul(scale(s, s, s), translate(-xr.anchor[0], -xr.anchor[1], -xr.anchor[2]))));
@@ -1037,6 +1046,26 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         area.radius = cfg.view_radius, area.fade = cfg.fade_width, area.below = cfg.view_below, area.above = cfg.view_above;
         area.fade_on = cfg.view_fade != 0;
         h_mode = cfg.hud_mode, h_height = cfg.hud_height, h_distance = cfg.hud_distance, h_scale = cfg.hud_scale;
+    }
+    // The left stick, relative to where you stand: "up" is from your head toward the play area's
+    // centre (walk round the table and it follows), easing to your head's facing when you lean in
+    // over the middle. The game reads the stick against its own camera, so turn it by the angle
+    // between that direction and the camera's forward as the table shows it.
+    if (xr.course && cfg.move_relative) {
+        const XrVector3f &a = views[0].pose.position, &b2 = views[1].pose.position;
+        const double hx = 0.5 * (a.x + b2.x), hz = 0.5 * (a.z + b2.z);
+        const double dx = -hx, dz = -t_dist - hz, d = std::hypot(dx, dz);
+        const XrQuaternionf &q = views[0].pose.orientation;
+        double fx = -2.0 * (q.x * q.z + q.w * q.y), fz = -(1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+        const double fl = std::hypot(fx, fz);
+        if (fl > 1e-3) fx /= fl, fz /= fl;
+        else fx = 0, fz = -1;
+        const double w = std::clamp((d - 0.08) / 0.15, 0.0, 1.0);
+        const double vx = w * (d > 1e-6 ? dx / d : 0) + (1 - w) * fx, vz = w * (d > 1e-6 ? dz / d : 0) + (1 - w) * fz;
+        const double vantage = std::atan2(vx, -vz); // a turn to the right of straight ahead, like cam_turn
+        xr.stick_turn.store(vantage - xr.cam_turn, std::memory_order_relaxed);
+    } else {
+        xr.stick_turn.store(0, std::memory_order_relaxed);
     }
     // diagnostic views: the whole level, or only the hexagon's cut without the fade
     if (dump && std::strstr(dump, "noedge")) limit = false;
@@ -1473,8 +1502,12 @@ bool xr_input(frontend::Input &in) {
     std::lock_guard lk(xr.pad_lock);
     in.buttons |= xr.pad.buttons;
     if (std::hypot(xr.pad.lx, xr.pad.ly) > 0.2f) {
-        in.circle_x = int16_t(std::clamp(xr.pad.lx, -1.0f, 1.0f) * 156);
-        in.circle_y = int16_t(std::clamp(xr.pad.ly, -1.0f, 1.0f) * 156);
+        // turn the stick to the right by stick_turn: up becomes the direction you face across the table
+        const double tr = xr.stick_turn.load(std::memory_order_relaxed), c = std::cos(tr), s = std::sin(tr);
+        const double x = c * xr.pad.lx + s * xr.pad.ly, y = -s * xr.pad.lx + c * xr.pad.ly;
+        const double m = std::max({std::fabs(x), std::fabs(y), 1.0}); // keep it inside the square the game expects
+        in.circle_x = int16_t(std::clamp(x / m, -1.0, 1.0) * 156);
+        in.circle_y = int16_t(std::clamp(y / m, -1.0, 1.0) * 156);
     }
     const bool reserve = xr.pad.reserve;
     xr.pad.reserve = false;
