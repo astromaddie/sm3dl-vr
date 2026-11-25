@@ -1503,7 +1503,19 @@ void vr_live_eye(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *color, SDL_GPUTextur
 
 void vr_live_end() { vrl::eye_frame.reset(), vrl::eye_prev.reset(); }
 
-void vr_live_motion(bool on) { vrl::motion_on = on; }
+// SM3DL_VR_MOTION_FILE=<path> (measuring only): the blend is on only while the file exists
+void vr_live_motion(bool on) {
+    static const char *file = std::getenv("SM3DL_VR_MOTION_FILE");
+    static int n = 0;
+    static bool there = true;
+    if (file && n++ % 45 == 0) {
+        std::error_code ec;
+        there = std::filesystem::exists(file, ec);
+    }
+    const bool want = on && (!file || there);
+    if (want != vrl::motion_on.load(std::memory_order_relaxed)) LOG("vr: motion blend %s", want ? "on" : "off");
+    vrl::motion_on = want;
+}
 
 void vr_live_theatre_on(bool on) { vrl::theatre_on = on; }
 
