@@ -464,6 +464,7 @@ struct Host {
     double perf_since = 0, last_display = 0;
     uint64_t perf_display = 0, perf_fresh = 0, perf_missed = 0, perf_published0 = 0, perf_top0 = 0;
     double sum_wait = 0, sum_record = 0, sum_submit = 0, sum_frame_cpu = 0, max_record = 0;
+    double q_wait = 0, q_hold[4] = {}, q_max = 0, sum_swait = 0;
     int64_t last_display_time = 0;
     double last_cpu = 0;
 } xr;
@@ -483,10 +484,17 @@ XrPath path(const char *s) {
     return p;
 }
 
-template <class F> void with_queue(F &&f) {
+// the runtime's calls that use SDL's queue, under SDL's submit lock (the game's submits wait
+// meanwhile). [vr-perf] q_wait and q_hold: per eye frame, waiting for the lock and holding it, by call.
+enum QueueCall { Q_BEGIN, Q_END, Q_ACQUIRE, Q_RELEASE, Q_CALLS };
+template <class F> void with_queue(QueueCall which, F &&f) {
+    const double t0 = now_s();
     SM3DL_LockVulkanQueue(xr.dev);
+    const double t1 = now_s();
     f();
+    const double t2 = now_s();
     SM3DL_UnlockVulkanQueue(xr.dev);
+    xr.q_wait += t1 - t0, xr.q_hold[which] += t2 - t1, xr.q_max = std::max(xr.q_max, t2 - t1);
 }
 
 // ---- the SDL hooks: the runtime makes the Vulkan instance and device ----
@@ -1166,10 +1174,12 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     uint32_t idx[2] = {};
     for (int e = 0; e < 2 && !phantom; e++) {
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        with_queue([&] { xrAcquireSwapchainImage(xr.eyes[e].chain, &ai, &idx[e]); });
+        with_queue(Q_ACQUIRE, [&] { xrAcquireSwapchainImage(xr.eyes[e].chain, &ai, &idx[e]); });
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wi.timeout = XR_INFINITE_DURATION;
+        const double sw0 = now_s();
         xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
+        xr.sum_swait += now_s() - sw0;
     }
     SDL_GPUTransferBuffer *dumps[2] = {}, *hud_dump = nullptr, *screen_dumps[2] = {};
     struct PartDump {
@@ -1408,7 +1418,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     pica::gpu::vr_live_lock(false);
     for (int e = 0; e < 2 && !phantom; e++) {
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        with_queue([&] { xrReleaseSwapchainImage(xr.eyes[e].chain, &ri); });
+        with_queue(Q_RELEASE, [&] { xrReleaseSwapchainImage(xr.eyes[e].chain, &ri); });
     }
     const double t2 = now_s();
     xr.sum_record += t1 - t0, xr.sum_submit += t2 - t1, xr.max_record = std::max(xr.max_record, t1 - t0);
@@ -1476,7 +1486,12 @@ void perf_line(double t, const XrFrameState &fs) {
                   xr.max_record * 1e3, xr.sum_submit / n * 1e3, double(fs.predictedDisplayPeriod) * 1e-6, xr.w, xr.h,
                   cfg.eye_rate, int(xr.state), fs.shouldRender ? "" : (xr.force ? " standby forced" : " standby"),
                   int(xr.course));
-    LOG("%s %s", line, pica::gpu::vr_live_stats().c_str());
+    const double nd = double(std::max<uint64_t>(1, xr.perf_display)) / 1e3;
+    LOG("%s q_wait=%.2f q_hold=%.2f/%.2f/%.2f/%.2f (max %.2f) swait=%.2f %s", line, xr.q_wait / nd, xr.q_hold[Q_BEGIN] / nd,
+        xr.q_hold[Q_END] / nd, xr.q_hold[Q_ACQUIRE] / nd, xr.q_hold[Q_RELEASE] / nd, xr.q_max * 1e3, xr.sum_swait / nd,
+        pica::gpu::vr_live_stats().c_str());
+    xr.q_wait = xr.q_max = xr.sum_swait = 0;
+    for (double &q : xr.q_hold) q = 0;
     xr.perf_since = t;
     xr.perf_display = xr.perf_fresh = xr.perf_missed = 0;
     xr.sum_wait = xr.sum_record = xr.sum_submit = xr.sum_frame_cpu = xr.max_record = 0;
@@ -1519,7 +1534,7 @@ void loop() {
         }
         const double t_waited = now_s();
         bool begun = false;
-        with_queue([&] { begun = ok(xrBeginFrame(xr.session, nullptr), "xrBeginFrame"); });
+        with_queue(Q_BEGIN, [&] { begun = ok(xrBeginFrame(xr.session, nullptr), "xrBeginFrame"); });
         if (!begun) continue;
         if (xr.last_display_time && fs.predictedDisplayPeriod > 0) {
             double steps = double(fs.predictedDisplayTime - xr.last_display_time) / double(fs.predictedDisplayPeriod);
@@ -1604,7 +1619,7 @@ void loop() {
         ei.environmentBlendMode = xr.blend;
         ei.layerCount = submit ? 1 : 0;
         ei.layers = submit ? layers : nullptr;
-        with_queue([&] { ok(xrEndFrame(xr.session, &ei), "xrEndFrame"); });
+        with_queue(Q_END, [&] { ok(xrEndFrame(xr.session, &ei), "xrEndFrame"); });
         // SM3DL_VR_FORCE_HZ (diagnostic): in forced standby the runtime paces at about 10 Hz, so the
         // eye passes in between are paced from our own clock at that rate, the same recording and
         // submits into textures of their own. The eye thread's CPU and GPU load is then the worn
