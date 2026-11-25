@@ -63,6 +63,7 @@
 #endif
 
 namespace sm3dl_vr {
+int vr_play_state(); // src/vr_camera.cpp: 1 play in a course, 0 a 3D scene that isn't play, -1 unknown
 
 #if !SM3DL_VR_XR
 // no OpenXR in this build (the desktop research build): the headset never starts
@@ -100,8 +101,14 @@ struct Settings {
     float hud_range = 0.6f;      // metres from the recentred head to the floating HUD
     float hud_pitch = 12.0f;     // degrees below straight ahead to the HUD's top edge
     float hud_scale = 1.0f;      // 1: 1.1 mrad per 3DS pixel (digits about 1 degree tall, whatever hud_range)
+    int cutscenes = 0;           // 0 cinema: 3D scenes that aren't play (cutscenes, the course intro, the
+                                 // world map, the title) on the theatre screen; 1 immersive: on the table
+    float cinema_distance = 3.0f;    // metres from the head to the theatre screen
+    float cinema_width = 3.6f;       // metres, the screen's width (5:3, the top screen's shape)
+    float cinema_separation = 0.064f; // metres apart the eyes' pictures are on the screen far away (0: flat)
 } cfg;
 const char *HUD_MODES[] = {"floating", "monitor", "off"};
+const char *CUTSCENE_MODES[] = {"cinema", "immersive"};
 std::set<std::string> edited;
 std::filesystem::path cfg_path;
 std::mutex cfg_lock;
@@ -109,7 +116,8 @@ double cfg_dirty_at = 0;
 
 const char *KEYS[] = {"table_distance", "table_height", "table_scale", "view_radius", "fade_width", "view_below", "view_above",
                       "view_fade", "table_yaw", "eye_size", "eye_rate", "game_frames", "snap_angle", "move_relative", "hud_mode", "hud_range",
-                      "hud_pitch", "hud_scale"};
+                      "hud_pitch", "hud_scale", "cutscenes", "cinema_distance",
+                      "cinema_width", "cinema_separation"};
 
 void set_key(const std::string &k, const std::string &v) {
     float f = std::strtof(v.c_str(), nullptr);
@@ -133,6 +141,12 @@ void set_key(const std::string &k, const std::string &v) {
     } else if (k == "hud_range") cfg.hud_range = std::clamp(f, 0.3f, 2.0f);
     else if (k == "hud_pitch") cfg.hud_pitch = std::clamp(f, -30.0f, 60.0f);
     else if (k == "hud_scale") cfg.hud_scale = std::clamp(f, 0.3f, 3.0f);
+    else if (k == "cutscenes") {
+        for (int m = 0; m < 2; m++)
+            if (v.find(CUTSCENE_MODES[m]) != std::string::npos) cfg.cutscenes = m;
+    } else if (k == "cinema_distance") cfg.cinema_distance = std::clamp(f, 0.5f, 20.0f);
+    else if (k == "cinema_width") cfg.cinema_width = std::clamp(f, 0.3f, 30.0f);
+    else if (k == "cinema_separation") cfg.cinema_separation = std::clamp(f, 0.0f, 0.1f);
 }
 std::string get_key(const std::string &k) {
     char b[32];
@@ -154,6 +168,10 @@ std::string get_key(const std::string &k) {
     else if (k == "hud_range") std::snprintf(b, sizeof b, "%.3f", cfg.hud_range);
     else if (k == "hud_pitch") std::snprintf(b, sizeof b, "%.1f", cfg.hud_pitch);
     else if (k == "hud_scale") std::snprintf(b, sizeof b, "%.2f", cfg.hud_scale);
+    else if (k == "cutscenes") std::snprintf(b, sizeof b, "%s", CUTSCENE_MODES[cfg.cutscenes]);
+    else if (k == "cinema_distance") std::snprintf(b, sizeof b, "%.2f", cfg.cinema_distance);
+    else if (k == "cinema_width") std::snprintf(b, sizeof b, "%.2f", cfg.cinema_width);
+    else if (k == "cinema_separation") std::snprintf(b, sizeof b, "%.3f", cfg.cinema_separation);
     else b[0] = 0;
     return b;
 }
@@ -406,6 +424,13 @@ struct Host {
     double last_anchor_t = 0;
     int course_frames = 0, flat_frames = 0;
     bool course = false;
+    // the theatre: 3D scenes that aren't play (vr_play_state), on a big screen with the game's view
+    bool theatre = false;
+    int want = 0, want_frames = 0;     // the view the frames ask for (0 flat, 1 table, 2 theatre) and for how long
+    double view_changed = -1;          // the last change of view: black, then a fade in
+    SDL_GPUTexture *screen[2] = {}, *screen_depth = nullptr;
+    double zero = 0;                   // the theatre's zero-parallax distance, smoothed (game units)
+    int last_play = -2;
     // the layer last submitted (repeated on the frames between fresh eyes)
     XrCompositionLayerProjectionView views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                  {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
@@ -416,6 +441,8 @@ struct Host {
     float diag_yaw = 0, diag_pitch = 0, diag_pos[3] = {0, 0, 0};
     bool described = false;
     std::string dump_dir;
+    std::string dump_file, theatre_file; // diagnostics: a dump named by the file's text; the theatre while it exists
+    std::string dump_name;
     double started = 0, course_since = -1; // the first table view (the diagnostic schedule starts there)
     // [vr-perf]
     double perf_since = 0, last_display = 0;
@@ -1024,20 +1051,40 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     pica::gpu::vr_live_lock(true);
     // each frame, so a desktop layout change can't turn the strip off
     pica::gpu::vr_live_hud(cfg.hud_mode == 0, cfg.hud_mode == 0 && xr.course);
+    pica::gpu::vr_live_theatre_on(xr.theatre);
     const pica::gpu::VrLiveInfo info = pica::gpu::vr_live_begin(cmd);
-    // a course frame is one with the table's world draws; anything else (menus, the map, the title)
-    // goes on a flat panel in front of you
+    // A 3D frame is one with the table's world draws; anything else (menus, the pause) goes on a
+    // flat panel in front of you. A 3D frame is play (the table) or not (the theatre): the game's
+    // own state says which (vr_play_state, vr_camera.cpp).
     const bool course_now = info.valid && info.have_camera && info.world >= 20;
     if (info.serial != xr.anchor_serial) {
         xr.anchor_serial = info.serial;
-        xr.course_frames = course_now ? xr.course_frames + 1 : 0;
-        xr.flat_frames = course_now ? 0 : xr.flat_frames + 1;
-        if (!xr.course && xr.course_frames >= 3) {
-            xr.course = true, xr.anchored = false;
-            if (xr.course_since < 0) xr.course_since = now_s();
-            LOG("[vr] table view (course)");
+        const int play = vr_play_state();
+        bool cinema = !play;
+        if (!xr.theatre_file.empty()) {
+            std::error_code ec;
+            cinema = std::filesystem::exists(xr.theatre_file, ec);
         }
-        if (xr.course && xr.flat_frames >= 10) xr.course = false, LOG("[vr] flat panel (menus and anything else)");
+        if (play != xr.last_play) LOG("[vr] game state: %s at frame %llu", play > 0 ? "play" : play == 0 ? "not play" : "unknown",
+                                      (unsigned long long)info.serial), xr.last_play = play;
+        const int want = !course_now ? 0 : cinema && cfg.cutscenes == 0 ? 2 : 1;
+        xr.want_frames = want == xr.want ? xr.want_frames + 1 : 1;
+        xr.want = want;
+        const int now = xr.theatre ? 2 : xr.course ? 1 : 0;
+        // a few game frames of the same answer before the view changes (flat needs more: a menu
+        // opening over a course keeps its first frames 3D). The table only goes to the theatre after
+        // 3 s: the course timer can reach 0 at the end of a course (the time bonus) a moment before
+        // the course itself ends, and play must never flip
+        const int need = want == 0 ? 10 : want == 2 && now == 1 ? 90 : 3;
+        if (want != now && xr.want_frames >= need) {
+            xr.course = want == 1, xr.theatre = want == 2;
+            if (xr.course) xr.anchored = false;
+            if (xr.course && xr.course_since < 0) xr.course_since = now_s();
+            xr.view_changed = now_s();
+            LOG("[vr] %s at frame %llu (%d world draws)",
+                want == 1 ? "table view (course)" : want == 2 ? "theatre (a 3D scene that isn't play)" : "flat panel (menus and anything else)",
+                (unsigned long long)info.serial, info.world);
+        }
     }
     M4 rot;
     M4 table = xr.course ? table_transform(info, now_s(), &rot) : M4{};
@@ -1101,7 +1148,7 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         wi.timeout = XR_INFINITE_DURATION;
         xrWaitSwapchainImage(xr.eyes[e].chain, &wi);
     }
-    SDL_GPUTransferBuffer *dumps[2] = {}, *hud_dump = nullptr;
+    SDL_GPUTransferBuffer *dumps[2] = {}, *hud_dump = nullptr, *screen_dumps[2] = {};
     struct PartDump {
         std::string name;
         SDL_GPUTransferBuffer *tb;
@@ -1113,6 +1160,36 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
     SDL_GPUTexture *bottom = xr.course ? nullptr : pica::gpu::vr_live_lcd(false, &bw, &bh);
     // the sky colour wherever the dome doesn't reach: the game's own, from the top of its view
     if (xr.course && top) pica::gpu::vr_live_sky_fill(cmd, top, 0.005f); // about 2 s to follow
+    // the theatre's two pictures: the game's view from a pair of eyes, at twice the 3DS's pixels
+    constexpr uint32_t SW = 800, SH = 480;
+    bool screen_ok = false;
+    float c_dist, c_width, c_sep;
+    {
+        std::lock_guard lk(cfg_lock);
+        c_dist = cfg.cinema_distance, c_width = cfg.cinema_width, c_sep = cfg.cinema_separation;
+    }
+    if (xr.theatre) {
+        if (!xr.screen[0]) {
+            for (auto &t : xr.screen) t = pica::gpu::vr_live_make_target(SW, SH, false);
+            xr.screen_depth = pica::gpu::vr_live_make_target(SW, SH, true);
+        }
+        // the pictures meet (zero parallax) halfway from the game camera to what it looks at, so
+        // nearly everything sits behind the screen; eased over half a second through the cuts
+        const float *p = info.pau;
+        const double d = std::sqrt((p[3] - p[0]) * (p[3] - p[0]) + (p[4] - p[1]) * (p[4] - p[1]) + (p[5] - p[2]) * (p[5] - p[2]));
+        const double want_zero = std::clamp(0.5 * d, 20.0, 20000.0);
+        static double zero_t = 0;
+        const double t = now_s(), k = 1 - std::exp(-std::clamp(t - zero_t, 0.0, 0.1) / 0.5);
+        zero_t = t;
+        xr.zero = xr.zero > 0 ? xr.zero + (want_zero - xr.zero) * k : want_zero;
+        const double sep = c_sep / std::max(0.1f, c_width); // the eyes' separation on the screen, in NDC halves
+        screen_ok = xr.screen[0] && xr.screen_depth;
+        for (int e = 0; e < 2 && screen_ok; e++)
+            // the pair's sides are swapped against the replay's NDC x, as measured: with -1 for the
+            // left eye, far scenery came out 14 px further left in the right eye's picture (r1)
+            screen_ok = pica::gpu::vr_live_theatre(cmd, xr.screen[e], xr.screen_depth, SW, SH, e ? -1 : 1, sep, xr.zero,
+                                                   info.clear);
+    }
     bool overlay_pass = false;
     auto draw_eye = [&](const XrView &view, SDL_GPUTexture *target, int e) {
         const M4 p = projection(view.fov, NEAR_M, FAR_M);
@@ -1124,7 +1201,14 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         int np = 0;
         pica::gpu::VrArea eye_area = area;
         to_float(inverse(pv), eye_area.unproject);
-        if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
+        if (xr.theatre) {
+            // the theatre: one picture per eye on a screen straight ahead at eye height, 5:3
+            if (screen_ok) {
+                const double sw = c_width, sh = sw * double(SH) / double(SW);
+                to_float(mul(pv, mul(translate(0, 0, -c_dist), scale(sw, sh, 1))), panels[np].mvp);
+                panels[np].tex = xr.screen[e], panels[np].min_alpha = 1, np++;
+            }
+        } else if (xr.course && h_mode == 0 && info.hud_tex && info.hud_w) {
             // the floating HUD: the game's own HUD sprites in a few groups hanging between you and
             // the play area, hud_range from the recentred head with their top edges hud_pitch below
             // straight ahead, each group turned to face the seated head. They're drawn over
@@ -1205,6 +1289,12 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
         pica::gpu::vr_live_eye(cmd, target, xr.eyes[e].depth, xr.w, xr.h, xr.course ? world.m : nullptr, sky.m,
                                xr.course ? info.clear : flat_clear, panels, np,
                                xr.course && limit ? &eye_area : nullptr, overlay_pass);
+        // a change of view: black for 0.25 s, then a 0.35 s fade in (settings-standard section 4)
+        if (xr.view_changed > 0) {
+            const double since = now_s() - xr.view_changed;
+            const float black = since < 0.25 ? 1.0f : float(std::max(0.0, 1 - (since - 0.25) / 0.35));
+            if (black > 0) pica::gpu::vr_live_tint(cmd, target, xr.w, xr.h, black);
+        }
     };
     for (int e = 0; e < 2; e++) {
         draw_eye(views[e], xr.eyes[e].images[idx[e]], e);
@@ -1230,6 +1320,17 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             SDL_GPUTextureRegion src{};
             src.texture = off[e], src.w = xr.w, src.h = xr.h, src.d = 1;
             SDL_GPUTextureTransferInfo dst{dumps[e], 0, xr.w, xr.h};
+            SDL_DownloadFromGPUTexture(cp, &src, &dst);
+            SDL_EndGPUCopyPass(cp);
+        }
+        for (int e = 0; e < 2 && xr.theatre && screen_ok; e++) {
+            // the theatre's pictures as they are, before the screen
+            SDL_GPUTransferBufferCreateInfo tbi{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, SW * SH * 4, 0};
+            screen_dumps[e] = SDL_CreateGPUTransferBuffer(xr.dev, &tbi);
+            SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+            SDL_GPUTextureRegion src{};
+            src.texture = xr.screen[e], src.w = SW, src.h = SH, src.d = 1;
+            SDL_GPUTextureTransferInfo dst{screen_dumps[e], 0, SW, SH};
             SDL_DownloadFromGPUTexture(cp, &src, &dst);
             SDL_EndGPUCopyPass(cp);
         }
@@ -1299,6 +1400,17 @@ bool render_eyes(const XrFrameState &fs, XrTime when, bool synthetic, const char
             save_png(hud_dump, xr.dump_dir + "/" + dump + "_hud.png", info.hud_w, info.hud_h);
             SDL_ReleaseGPUTransferBuffer(xr.dev, hud_dump);
         }
+        for (int e = 0; e < 2; e++)
+            if (screen_dumps[e]) {
+                save_png(screen_dumps[e], xr.dump_dir + "/" + dump + "_screen" + std::to_string(e) + ".png", SW, SH);
+                SDL_ReleaseGPUTransferBuffer(xr.dev, screen_dumps[e]);
+            }
+        if (xr.theatre)
+            LOG("[vr-dump] %s: theatre, frame %llu, zero parallax %.0f units (camera to target %.0f), %d world %d sky %d backdrop "
+                "%d overlay %d hud draws", dump, (unsigned long long)info.serial, xr.zero,
+                std::sqrt(double((info.pau[3] - info.pau[0]) * (info.pau[3] - info.pau[0]) + (info.pau[4] - info.pau[1]) * (info.pau[4] - info.pau[1]) +
+                                 (info.pau[5] - info.pau[2]) * (info.pau[5] - info.pau[2]))),
+                info.world, info.sky, info.backdrop, info.overlay, info.hud);
         for (auto &pd : part_dumps) {
             save_png(pd.tb, xr.dump_dir + "/" + dump + "_" + pd.name + ".png");
             SDL_ReleaseGPUTransferBuffer(xr.dev, pd.tb);
@@ -1409,7 +1521,23 @@ void loop() {
         const bool render = fs.shouldRender || xr.forcing;
         // the synthetic head's schedule (diagnostic runs, standby only)
         const char *dump = nullptr;
-        if (render)
+        if (render && !xr.dump_file.empty() && xr.perf_display % 9 == 0) {
+            // SM3DL_VR_DUMP_FILE: a dump now, "<name> [<yaw> <pitch> <x> <y> <z>]" (the synthetic head)
+            std::ifstream in(xr.dump_file);
+            std::string line;
+            if (in && std::getline(in, line) && !line.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(xr.dump_file, ec);
+                std::istringstream ls(line);
+                std::string name;
+                float v[5] = {0, 0, 0, 0, 0};
+                ls >> name >> v[0] >> v[1] >> v[2] >> v[3] >> v[4];
+                xr.diag_yaw = v[0], xr.diag_pitch = v[1], xr.diag_pos[0] = v[2], xr.diag_pos[1] = v[3], xr.diag_pos[2] = v[4];
+                xr.dump_name = name.substr(0, 60);
+                if (!xr.dump_name.empty()) dump = xr.dump_name.c_str();
+            }
+        }
+        if (render && !dump)
             for (auto &d : xr.diag)
                 if (!d.done && xr.course_since > 0 && t - xr.course_since >= d.at) {
                     xr.diag_yaw = d.yaw, xr.diag_pitch = d.pitch, xr.diag_pos[0] = d.x, xr.diag_pos[1] = d.y,
@@ -1481,6 +1609,8 @@ void xr_start(SDL_GPUDevice *device) {
     xr.force = std::atoi(env_or("SM3DL_VR_FORCE_RENDER", "0")) != 0;
     xr.dump_dir = env_or("SM3DL_VR_DUMP_DIR", "");
     xr.force_file = env_or("SM3DL_VR_FORCE_FILE", "");
+    xr.dump_file = env_or("SM3DL_VR_DUMP_FILE", "");
+    xr.theatre_file = env_or("SM3DL_VR_THEATRE_FILE", "");
     if (const char *e = std::getenv("SM3DL_VR_DIAG_VIEWS")) {
         std::string list = e;
         std::replace(list.begin(), list.end(), ',', ';'); // either separates the views

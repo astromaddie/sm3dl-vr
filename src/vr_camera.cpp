@@ -55,6 +55,7 @@
 #include "recomp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -533,6 +534,14 @@ void script_tick() {
 
 } // namespace
 
+// Whether a 3D scene is play (the table) or not (the theatre): whether the course timer is running,
+// the word at +0x18 of *0x3e23c4, +0x14, +0x1c, +0x90, +0x1b0, +0x24 (the chain log_tick reads the
+// course timer through). The chain resolves on every scene, but the word is 0 on the title, the world
+// map and the menus, and 11000 counting down from the first frame of 1-1, running, jumping and the
+// pause included (2026-11-25, runs r1 and r4). Set at the top of each dispatch.
+std::atomic<int> play_state{0};
+int vr_play_state() { return play_state.load(std::memory_order_relaxed); }
+
 bool hid_scripted() { return script.running; }
 frontend::Input hid_script_input() { return script.now; }
 
@@ -582,6 +591,38 @@ void probe_stop() {
     probe.evs.shrink_to_fit();
     probe.dir.clear();
 }
+// SM3DL_VR_TRIGGER_DIR=<dir> (diagnostics): files dropped there start things at the next logic
+// tick. heap_<name>: the guest's globals and heaps, committed pages only, as (address, 4 KiB)
+// records, into SM3DL_VR_DUMP_DIR/heap_<name>.bin. calls_<name>: the call probe (as
+// SM3DL_VR_PROBE) for 4 dispatches into SM3DL_VR_DUMP_DIR/calls_<name>/. For finding game state by
+// how it differs between scenes.
+void trigger_tick() {
+    static const char *dir = std::getenv("SM3DL_VR_TRIGGER_DIR");
+    static const char *out = std::getenv("SM3DL_VR_DUMP_DIR");
+    if (!dir || !out || dispatches % 8) return;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string file = entry.path().filename().string();
+        std::filesystem::remove(entry.path(), ec);
+        if (file.rfind("heap_", 0) == 0) {
+            const auto path = std::filesystem::path(out) / (file + ".bin");
+            if (std::FILE *f = std::fopen(path.string().c_str(), "wb")) {
+                size_t pages = 0;
+                for (auto [lo, hi] : {std::pair<uint32_t, uint32_t>{0x00100000, 0x00500000}, {0x08000000, 0x10000000},
+                                      {0x14000000, 0x1c000000}})
+                    for (uint32_t a = lo; a < hi; a += 0x1000)
+                        if (mem::is_committed(a)) std::fwrite(&a, 4, 1, f), std::fwrite(mem::ptr(a), 1, 0x1000, f), pages++;
+                std::fclose(f);
+                LOG("vr: heap dump %s at tick %u, %zu pages", file.c_str(), rd(TICKS), pages);
+            }
+        } else if (file.rfind("calls_", 0) == 0 && !probe_on) {
+            probe.dir = (std::filesystem::path(out) / file).string();
+            probe.dispatches = 4;
+            probe_start();
+        }
+        return; // one a tick
+    }
+}
 } // namespace
 void probe_gpu(uint32_t kind, uint32_t a, uint32_t b) {
     std::lock_guard lk(probe.lock);
@@ -608,9 +649,19 @@ extern "C" void f_003a19bc(Ctx *RECOMP_RESTRICT ctx) {
     if (stage == 0) {
         if (!(rd(DISPATCH) & 1)) { // the logic tick runs next
             script_tick();
+            trigger_tick();
             log_tick();
             clip_tick();
             if (frozen.on) frozen_tick();
+        }
+        {
+            uint32_t timer = rd(0x003e23c4);
+            for (uint32_t off : {0x14u, 0x1cu, 0x90u, 0x1b0u, 0x24u}) timer = timer ? rd(timer + off) : 0;
+            const uint32_t left = timer ? rd(timer + 0x18) : 0;
+            const bool play = left != 0 && left < 10000000;
+            if (play != (play_state.load(std::memory_order_relaxed) == 1))
+                LOG("vr: game state %s at tick %u", play ? "course (play)" : "not a course", rd(TICKS));
+            play_state.store(play ? 1 : 0, std::memory_order_relaxed);
         }
         uint32_t cam = rd(ACTIVE);
         if (cam != last_camera && cam) LOG("vr: active camera %08x at tick %u", cam, rd(TICKS));

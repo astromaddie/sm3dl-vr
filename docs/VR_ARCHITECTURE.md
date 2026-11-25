@@ -538,6 +538,47 @@ The reserve item button. D-pad Up was bound on the Frame profile (the runtime ac
 | Reserve tap | `pad-up` 24 of 24 ready in both runs. The new binding: the Frame profile took all 20 suggestions (bumpers included). Nobody pressed the bumper, and I couldn't get an item into the box, so the drop itself is for the wear test | `vr-lines.txt` |
 | Cost | Fade pass, where the HUD now draws: 0.20 to 0.22 ms standing, 0.22 to 0.24 running. The level pass, which lost the HUD's quads, went from 2.48 to 2.61 and 2.71 to 2.93 between the two runs, which I read as run-to-run spread. Per eye 2.68 to 2.84 ms standing, 2.92 to 3.16 running. Both runs had the headset in standby at about 9 Hz, so these are pass times, not 90 Hz figures. Logic held 29.9 updates a second | `trace-*.json.gz` |
 
+### The theatre: 3D scenes that aren't play (2026-11-25)
+
+After wearing it the user said the world map was janky and that cinematics should play on a 3D theatre screen instead of as the table. Until now every frame with a camera and 20 or more world draws went to the table, so the title screen and the world map were drawn as a miniature anchored to whatever their camera did.
+
+What the map looked like on the table (run `r1`, `maptab1..3`): the map has no sky dome, only a green clear colour, so the room filled with flat green, and the map itself was a thin checkerboard strip about 1.4 m across with Mario, the level nodes and the signs a few millimetres tall. Its labels (W1-1, the lives) are overlay draws, so they were left off. Nothing was broken in the replay; it's a scene laid out for one fixed side-on camera, and as a miniature it has nothing to show. On the theatre it's the game's own picture, labels and background included, with depth. I didn't build a steady miniature of the map: it would still lose the labels and the background, and it's one camera shot by design.
+
+How it works (`src/vr_xr.cpp` render_eyes, `vr_live_theatre` in `src/vr_live_gpu.inc`):
+
+- Each game frame is flat (no camera, or under 20 world draws: menus, the course card), play (the table), or a 3D scene that isn't play (the theatre). The view changes after three game frames of the same answer (ten for flat, as before). Every change goes black for 0.25 s and fades in over 0.35 s, drawn over each eye last.
+- The screen is 3.6 m wide (5:3, the top screen's shape) at 3 m, straight ahead at eye height in the play space: about 62 by 39 degrees from the seat. The rest of the eye is the flat panels' dark grey.
+- Each eye gets its own 800x480 picture, replayed from the newest game frame: every kind of draw in frame order (world, sky, backdrop, the shadow volumes and quads, overlay and 2D), turned upright as the HUD atlas is. World, sky and backdrop draws go through `E = S R P T P^-1`: the draw's own P (kept per draw now), an eye offset T in the game's view space, the quarter turn R, and a sideways shift S of the picture. The 2D draws, the overlay draws (counters, the game's own fades) and the shadow quads stay on the screen plane, so the game's fades and HUD show as the game drew them.
+- The pair: far away the two pictures are `cinema_separation` (64 mm) apart on the screen, so the horizon looks far away; T brings them together at half the game camera's distance to its target (eased over 0.5 s through cuts). So Mario and nearly everything else sit behind the screen, as the playbook asks (positive parallax only). On the map that's 375 units, on the title 4,750.
+- The sign: my first version moved the left eye's points toward the picture's +x, and the right picture came out 14 px left of the left one at the horizon, which puts the scene in front of the screen (`r1` dumps). The pair is swapped against the replay's NDC x now.
+- Why not the game's own stereo: the second eye iteration (the 3D slider path) doesn't run in this port (section 1), and if it did it would be a second guest draw pass on the CPU, which already sets the 30 Hz budget. The replayed pair costs nothing on the guest side.
+
+Telling play from the rest is game state, not a heuristic: whether the course timer is running. That's the word at `+0x18` of `*0x3e23c4`, `+0x14`, `+0x1c`, `+0x90`, `+0x1b0`, `+0x24`, the chain the state log already reads the course timer through (`log_tick`). The chain resolves in every scene, but the word is 0 on the title, the world map and the menus, and non-zero from 1-1's first frame on. It's read at the top of each dispatch (`vr_play_state`, `src/vr_camera.cpp`). So play means "a course is running": the course start, the pause and anything else inside a course stay on the table, as before. The table only gives way to the theatre after 3 s of "not play" (90 game frames, against 3 for the other changes), in case the timer reaches 0 a moment before a course ends (the time bonus at the goal).
+
+Two signals I tried first and dropped. Call probes (every guest call for four dispatches, `SM3DL_VR_TRIGGER_DIR` with a `calls_<name>` file) at the title, the map and four points of 1-1 found 208 functions that ran at all four 1-1 points and at neither the title nor the map. I took `0x26df08`, once a logic tick; in `r2` it stopped for about 4 s while Mario ran (ticks 5975 to 6100) and the view went to the theatre mid-play. Then the timer object's pointer itself, which turned out to be non-null on the title too (`r3` put everything on the table). The heap dumps (`heap_<name>` files) also show game globals that are 0 outside a course and set inside it (`0x3ef688`, `0x3f388c`), but they look like statics set the first time a course loads, so I didn't trust them to go back to 0 on the map.
+
+What's there to show, and what I couldn't reach:
+
+- 1-1 has no intro flyover in this build with this save. Entering it shows the 2D "WORLD 1-1" card (flat panel), then play starts with the timer running: 498 at the first course frame (`r1` screenshots `i1` to `i16`).
+- The title screen is a 3D scene and goes to the theatre.
+- The opening story and the Bowser and castle scenes aren't reachable unattended from the W1 seed save. By the rule, a scene that runs outside a course goes to the theatre and one that plays inside a running course stays on the table. Neither is verified.
+- The flagpole isn't reached by any script yet. It's inside the course, so by the rule it stays on the table, with the 3 s hold for the time bonus; unverified.
+
+| Test (Frame, forced render from a synthetic seated head, headset in standby at about 10 Hz) | Result | Evidence |
+|---|---|---|
+| The map on the table, before | A flat green void with a thin checkerboard strip; the labels left off | `r1/dumps/maptab1_eye0.png` |
+| Title and map on the theatre, both eyes | The game's own picture on the screen, labels and background in | `r4/dumps/title_eye*.png`, `map_eye*.png`, `*_screen*.png` |
+| Stereo on the screen (`disp.py`, both pictures per band of rows) | Map: far rows 13 px apart (64 mm is 14.2 px), the rows nearest the camera 0 to 7, the right picture to the right. Title, all at the camera's target: 7 px everywhere | `r4/dumps/map_screen*.png`, `title_screen*.png` |
+| Mode switches, title to map into 1-1 (f0529bd) | Theatre (title), flat (menus), theatre (map), flat (course card), table from the first course frame, then no change through standing, running, three jumps, the pause and after it | `r4/vr-lines.txt` |
+| Course timer word per logic tick | 0 on every tick before 1-1, never 0 after | `r4/dumps/state.csv` |
+| Logic | 29.9 updates a second in 43 of 47 windows, 29.7 or 28.8 in the others (loads and dump windows) | `r4/vr-lines.txt` |
+| GPU per eye at 1728, theatre (map) | 1.72 ms for the eye's picture plus 0.31 ms for the eye pass | `r4/trace-map.json.gz` |
+| GPU per eye at 1728, 1-1 table | 2.95 ms standing, 3.38 running (level plus fade). The same script on hudfront's base run gives 2.67 and 2.94, my r1 2.61 and 3.14: the table path is unchanged and runs differ by about 10% | `r4/trace-standing.json.gz`, `trace-running.json.gz` |
+
+These are standby pass times at about 10 Hz, not 90 Hz figures.
+
+Diagnostics added for this: `SM3DL_VR_DUMP_FILE=<path>` (a dump of both eyes when the file appears, named by its first line, `<name> [yaw pitch x y z]` for the synthetic head; in the theatre the two pictures too, as `<name>_screen0/1.png`), `SM3DL_VR_THEATRE_FILE=<path>` (3D frames go to the theatre while the file exists) and `SM3DL_VR_TRIGGER_DIR=<dir>` (`heap_<name>`: the guest's globals and heaps, committed pages, into the dump dir; `calls_<name>`: the call probe for four dispatches).
+
 ### Keys and defaults
 
 In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
@@ -564,6 +605,10 @@ In `<data dir>/vr.ini`, each overridable with `SM3DL_VR_<KEY>`:
 | hud_pitch | 12 | degrees below straight ahead to the HUD's top edge. Added 2026-11-25 |
 | hud_scale | 1.0 | 1 is 1.1 mrad per 3DS pixel (0.66 mm at hud_range 0.6), the counters' digits about 1.1 degrees tall |
 | (retired) | | hud_height and hud_distance went on 2026-11-25 when the HUD moved in front; an old vr.ini that still has them is fine, they're ignored |
+| cutscenes | cinema | cinema: 3D scenes that aren't play (the title, the world map, scenes outside a course) on the theatre screen; immersive: on the table as before. Added 2026-11-25 |
+| cinema_distance | 3.0 | metres from the head to the theatre screen |
+| cinema_width | 3.6 | metres, the theatre screen's width (its height follows the top screen's 5:3) |
+| cinema_separation | 0.064 | metres apart the two eyes' pictures sit on the screen for things far away; 0 is a flat picture |
 
 ### Controls
 
@@ -599,3 +644,4 @@ Seated, about 10 minutes in 1-1 (2026-11-25, the play area):
 7. Try the left grip with the right stick for scale and height, and snap turns. Say whether the drawn area feels big enough and the fade wide enough (`view_radius`, `fade_width` in `vr.ini`; a bigger scale wakes things further out too).
 8. Check the HUD (2026-11-25): it floats in front of the play area, above its far side from the seat, with coins and lives on the left, Star Medals and the reserve item in the middle, the timer on the right. Nothing in the level should ever cover it. Lean in over the play area and it should stay clear of Mario. Say whether the numbers read at a glance and whether it sits at a comfortable height and distance (`hud_range`, `hud_pitch` and `hud_scale` in `vr.ini`).
 9. Get a power-up into the reserve box, then press the right bumper: you should feel a tick and the item should drop. The slot should show just its rim and the item, no white disc.
+10. The theatre (2026-11-25): from the title and on the world map you should see the game's own picture on a big screen about 3 m ahead, with depth behind it, and a short fade through black whenever the view changes (title, menus, map, the course card, the course). Walk Mario around the map for a bit. Then play into 1-1 and on to the flagpole: the table should stay through the whole course, the goal and the time bonus included, and only go back to the screen on the map. Say whether the screen's size and distance feel right and whether the depth is comfortable (`cinema_width`, `cinema_distance`, `cinema_separation`; `cutscenes=immersive` turns the theatre off).
