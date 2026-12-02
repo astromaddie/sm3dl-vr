@@ -150,6 +150,7 @@ def set_compat(appid, tool):
     # (replace a mapping already there for this id)
     text = without_mapping(text, appid)
     m = re.search(r'(\n(\t*)"CompatToolMapping"\n\t*\{\n)', text)
+    tabs = m.group(2) + "\t"
     block = ('%s"%d"\n%s{\n%s\t"name"\t\t"%s"\n%s\t"config"\t\t""\n%s\t"priority"\t\t"250"\n%s}\n'
              % (tabs, appid, tabs, tabs, tool, tabs, tabs, tabs))
     text = text[:m.end()] + block + text[m.end():]
