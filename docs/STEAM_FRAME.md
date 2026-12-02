@@ -28,7 +28,7 @@ Guest memory is one 4 GB reservation with 4 KB pages (`runtime/src/memory.cpp:35
 
 ## Route for the Frame
 
-Linux ARM64, cross-compiled on this PC with clang-18 and lld against the Steam Runtime sniper ARM64 sysroot, launched through `SteamLinuxRuntime_4-arm64`. That's the Star Fox Enhanced setup (toolchain file, sysroot prep script, ELF validator) from the `steam-frame-porting` playbook. Reasons:
+Linux ARM64, cross-compiled on this PC with clang-18 and lld against the Steam Runtime sniper ARM64 sysroot, launched through `SteamLinuxRuntime_4-arm64`. That's the same setup I used for Star Fox Enhanced (toolchain file, sysroot prep script, ELF validator). Reasons:
 
 - The generated code and the runtime are already portable C and C++. Only the shader JIT and a handful of SSE helpers stop an aarch64 build.
 - The Rust and DXC tools only run on the build host, so the existing `build_linux.py` stages (download, extract, relocate, recompile) stay as they are. Only the CMake stage needs a toolchain file.
@@ -38,14 +38,14 @@ Risks:
 
 - Vertex shading cost on the Frame's CPU. Every vertex goes through the PICA shader on the CPU, and the AArch64 build loses the JIT. The title screen costs about 6 ms of shading per second (8,000 vertices a second, 2026-11-24 probe). A course will be much heavier, and I haven't measured one yet. If the interpreter can't keep 60 guest frames a second, a NEON JIT becomes part of the critical path.
 - SDL_GPU and OpenXR. SDL 3.4.0's GPU API has no OpenXR entry point (checked `include/SDL3/SDL_gpu.h`, 2026-11-24). The VR renderer needs the runtime's swapchain images, so either SDL's Vulkan backend gets a small pinned patch (create the instance and device through `XR_KHR_vulkan_enable2`, wrap swapchain `VkImage`s as GPU textures), or the VR pass moves onto its own Vulkan device with shared images. I'd start with the SDL patch.
-- GCC 10 headers in the sniper sysroot lack some C++20 library pieces (`std::bit_cast` at least, per the playbook). The runtime uses C++20, so expect a few compat shims.
+- GCC 10 headers in the sniper sysroot lack some C++20 library pieces (`std::bit_cast` at least). The runtime uses C++20, so expect a few compat shims.
 - Turnip and SDL_GPU: the desktop path relies on SDL_GPU Vulkan features that lavapipe in WSL doesn't offer (see the probe). I haven't seen this renderer on Turnip yet.
 
 Docker native arm64 (the F-Zero X route) works too, but it runs under qemu on this x86 PC and the game code is 108 MB of C. Cross-compiling is the better fit here.
 
 ## x86_64 Linux build in WSL (2026-11-24)
 
-The ROM is the user's EUR dump, `Super Mario 3D Land (Europe) (En,Fr,De,Es,It,Nl,Pt,Ru) (Rev 2).3ds` (No-Intro calls it Rev 2). The repo's own checks accept it: product `CTR-P-AREP`, title `0004000000053F00`, not encrypted, ExHeader and ExeFS SHA-256 verified, and the unpacked `code.bin` matches the supported hash `e1d7e188...` (`tools/build_linux.py:132`). The relocator reports 16 IPS blocks for EUR, and recomp wrote 18,777 functions in 44 files (108.8 MB).
+The ROM is my EUR dump, `Super Mario 3D Land (Europe) (En,Fr,De,Es,It,Nl,Pt,Ru) (Rev 2).3ds` (No-Intro calls it Rev 2). The repo's own checks accept it: product `CTR-P-AREP`, title `0004000000053F00`, not encrypted, ExHeader and ExeFS SHA-256 verified, and the unpacked `code.bin` matches the supported hash `e1d7e188...` (`tools/build_linux.py:132`). The relocator reports 16 IPS blocks for EUR, and recomp wrote 18,777 functions in 44 files (108.8 MB).
 
 WSL was missing a few things, and I couldn't use sudo, so I installed them into a local prefix under `~/build/sm3dl-triage`:
 
@@ -319,9 +319,9 @@ Same results: logic with the 622-tick script (`SM3DL_VR_SCRIPT`, state log per t
 
 Wearing 1938253 at 90 Hz, 1-1 ran normally at first, then for about 40 s after it started it ran at 55 to 75% speed (556, 335, 449, 414 and 561 top frames per 10 s against 599). The eyes held 90 the whole time. In those windows the eye thread's `wait` (xrWaitFrame) fell from about 7 ms to 0.4 to 4 ms, but its CPU per frame only went from about 3 to 3.5 ms. So about 6 ms of every 11.1 ms frame went into the runtime's calls. xrBeginFrame, xrEndFrame and the swapchain acquire and release run under SDL's submit lock, because the runtime uses SDL's queue. While the eye thread holds it, nothing else can submit, and the game's list ends wait.
 
-No earlier run had the eyes' real 90 Hz load while logic was measured: forced-render runs get the headset's standby at about 10 Hz. `SM3DL_VR_FORCE_HZ=90` paces the eye pass from our own clock in forced standby, the same recording and submits into textures of their own (2 s of passes after each standby frame, about 86 Hz). `SM3DL_VR_FORCE_HZ_FILE` switches it with a file. It doesn't have the compositor's GPU work or the runtime's waits, so it's a floor for the worn load, not the same thing. The headset thread is called `xr-eyes` now.
+No earlier run had the eyes' real 90 Hz load while logic was measured: forced-render runs get the headset's standby at about 10 Hz. `SM3DL_VR_FORCE_HZ=90` paces the eye pass from our own clock in forced standby, the same recording and submits into textures of their own (2 s of passes after each standby frame, about 86 Hz). `SM3DL_VR_FORCE_HZ_FILE` switches it with a file. It doesn't have the compositor's GPU work or the runtime's waits, so it's a floor for the load with a headset on, not the same thing. The headset thread is called `xr-eyes` now.
 
-What that showed in 1-1 with the user's table settings (runs r1 to r3, big core and motion blend on unless noted):
+What that showed in 1-1 with my table settings (runs r1 to r3, big core and motion blend on unless noted):
 
 | Window | Eyes | Eye draws per frame | Logic/s | Commands cpu ms/s | Game submit ms/s | GPU busy |
 |---|---|---|---|---|---|---|
@@ -336,11 +336,11 @@ What that showed in 1-1 with the user's table settings (runs r1 to r3, big core 
 
 The CPU isn't short: the whole process uses about 1.3 of its 5 cores with the eyes paced, and the eye thread about 160 ms a second (about 2 ms a frame). The GPU is: the eyes alone take about 6.5 ms of GPU a frame at this spot (the main eye pass is 2.96 ms per eye, 9 bins of 576 by 576), 70% busy before the compositor's own work. The user's heavy view had about twice the eye draws (500 to 650 a frame), so there the GPU was full, and the runtime waits for it inside those calls. I can't see which call it is without the headset on, so `[vr-perf]` now times them: `q_wait` (waiting for the lock), `q_hold=begin/end/acquire/release` (holding it, ms per eye frame), `swait` (swapchain image waits) and `gwait` (the fix's wait).
 
-To check the mechanism I made the paced passes wait for the pass before them while holding the lock (`SM3DL_VR_FORCE_RUNTIME_FILE`). At about 0.9 ms held per frame, the game's submits went from 2 to 17 to 29 ms a second and logic lost a few percent. The worn windows held it about 6 ms a frame.
+To check the mechanism I made the paced passes wait for the pass before them while holding the lock (`SM3DL_VR_FORCE_RUNTIME_FILE`). At about 0.9 ms held per frame, the game's submits went from 2 to 17 to 29 ms a second and logic lost a few percent. The windows with a headset on held it about 6 ms a frame.
 
 The fix: the eye thread takes a fence on its submit and waits for it before the next xrBeginFrame, outside the lock. If the runtime is waiting for our last frame's GPU work, it's already done by the time we call in. With the runtime-like wait on, that took the game's submits back to 1.9 ms a second and logic to 29.9, with 0 missed frames. The eye thread waits 0.5 to 1.1 ms a frame there instead. `SM3DL_VR_EYE_FENCE=0` turns it off; `SM3DL_VR_EYE_FENCE_FILE` switches it with a file in diagnostic runs. Eye dumps after the fix are the same 1-1 picture in both eyes (r3 `yaw0`, `lean`).
 
-What's left here: if the runtime waits on the compositor rather than on our work, the fence won't cover it, and `q_hold` in a worn run will show it. The eye pass itself is the GPU's biggest cost. The game's course HUD target (160 by 1176) also takes about 1.4 ms of GPU on every game frame, about 100 ms a second, which is a lot for what it draws.
+What's left here: if the runtime waits on the compositor rather than on our work, the fence won't cover it, and `q_hold` in a run with a headset on will show it. The eye pass itself is the GPU's biggest cost. The game's course HUD target (160 by 1176) also takes about 1.4 ms of GPU on every game frame, about 100 ms a second, which is a lot for what it draws.
 
 ## What's left on the speed path
 
@@ -362,7 +362,7 @@ I don't think a NEON-tuned interpreter alone closes a 2.5x gap, since `run_shade
 
 ## The VR build on the Frame (2026-11-24)
 
-The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built with `SM3DL_FRAME_VR=1 tools/steam_frame/build.sh` and installed with `FRAME_TITLE=SM3DLFrameVR tools/steam_frame/frame.sh install <package>`. Set its per-app rate to 90 before launch with `frame.sh refresh 90`. It draws both eyes every frame at 1,728 square. The table, its keys, the control map and the wear test are in VR_ARCHITECTURE.md (Eye budget decision and section 11).
+The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built with `SM3DL_FRAME_VR=1 tools/steam_frame/build.sh` and installed with `FRAME_TITLE=SM3DLFrameVR tools/steam_frame/frame.sh install <package>`. Set its per-app rate to 90 before launch with `frame.sh refresh 90`. It draws both eyes every frame at 1,728 square. The table, its keys and the control map are in VR_ARCHITECTURE.md (Eye budget decision and section 11).
 
 2026-11-24: the course HUD floats over the table's far edge now, as the game's own sprites in three groups, and the top-screen monitor is gone from the default (`hud_mode` floating, monitor or off; `hud_height`, `hud_distance`, `hud_scale` in `vr.ini`). How it's built is in VR_ARCHITECTURE.md, section 11, "The floating HUD". The atlas is one extra 1200x840 pass per new game frame (30 a second) plus its mip chain.
 
@@ -375,7 +375,7 @@ The VR build is its own Steam title, `SM3DLFrameVR` (app id 2623355626), built w
 
 Logic held 29.9 updates a second in both. One run each, so I wouldn't read much into the 0.1 to 0.2 ms between them; the fix didn't add anything to the eye passes. Both are above the 2.00 ms measured at 4343691 before the floating HUD and the per-model cache went in, and I haven't split that up.
 
-1-1 on the Frame with 4343691, forced eyes from a synthetic seated head (nobody wearing it), 10 s windows:
+1-1 on the Frame with 4343691, forced eyes from a synthetic seated head (nobody in the headset), 10 s windows:
 
 | Eye size | Where | fps | Missed | GPU per eye | CPU record |
 |---|---|---|---|---|---|
@@ -386,7 +386,7 @@ Logic held 29.9 updates a second in both. One run each, so I wouldn't read much 
 
 Frames are missed in the windows with an eye dump (each one waits on a fence) and while the replay builds its first pipelines, about 85 ms each on a worker.
 
-2026-11-25: the square table is gone. The level fades into the sky past `view_radius` (0.5 m, 2,000 units) over `fade_width` (0.2 m), the anchor's height follows the ground, and the clipping judge wakes every actor in the drawn area, so the frozen cache is off by default. This reverses the 2026-11-24 "frozen, presentation only" choice at the user's request. How it works, the keys and the wear test are in VR_ARCHITECTURE.md, section 11, "The play area". Numbers in 1-1 with the same run script (forced render, synthetic seated head, 10 s windows outside the dump windows):
+2026-11-25: the square table is gone. The level fades into the sky past `view_radius` (0.5 m, 2,000 units) over `fade_width` (0.2 m), the anchor's height follows the ground, and the clipping judge wakes every actor in the drawn area, so the frozen cache is off by default. This reverses the 2026-11-24 "frozen, presentation only" choice. How it works and the keys are in VR_ARCHITECTURE.md, section 11, "The play area". Numbers in 1-1 with the same run script (forced render, synthetic seated head, 10 s windows outside the dump windows):
 
 | Build | GPU per eye standing | GPU per eye running | GPU busy | Logic updates/s | Eyes | Command thread CPU ms/s |
 |---|---|---|---|---|---|---|

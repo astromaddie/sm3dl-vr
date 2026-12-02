@@ -61,8 +61,8 @@ Per-eye 3D rendering doesn't need a rewrite. Every triangle reaches the host GPU
   - The `+0x30` list isn't executors. It's the hit sensor keeper: `{?, count, array}` of sensors, each with a host (`+0x28`), a followed position or matrix (`+0x2c`, `+0x30`), an offset (`+0x34`), a valid flag (`+0x24`), and a sensor group at `+0x20` that it's linked into and out of (`0x1cb5d4`, `0x1cb5ec`). `0x1eba8c` recomputes a sensor's centre from its host. It's Galaxy's HitSensor layout. Unhooking it stops collision with a clipped actor and has nothing to do with drawing.
   - Scene and draw membership go through one request queue: `*(*(actor+0x18))` holds four sets, and `0x252b1c(queue, actor, kind)` moves the actor into set `kind` and out of its opposite (0 scene connect, 1 scene disconnect, 2 draw connect, 3 draw disconnect). `0x252b04` is kind 1, `0x24b938` kind 0, `0x250f7c` kind 2, `0x250f94` kind 3. A connect and a disconnect cancel in the queue, so a pair of requests that's never made leaves the draw exactly as it was.
 - How much it hides: in a 1-1 course tick the judge runs about 180 range tests, and about 160 say out of range. With the tests forced to "in range" (`SM3DL_VR_CLIP=off`, diagnostic only because it changes logic), one capture had 314 actor-sized draws reaching 16.6k units from the camera, the whole course. The same spot with clipping on had 43 reaching 3.3k. Coins, blocks, enemies and moving platforms all count as actors here, so the far part of the course is mostly missing its props and platforms.
-- What it would take for presentation only. Widening the judge itself (a bigger far distance, a wider frustum, or the capture camera put into the judge) is a logic change: clipped actors mostly don't move, so enemies and platforms further out would start moving earlier, the same as a ~2,000-unit activation radius getting bigger. The user picked the presentation-only route (2026-11-24): keep the judge as it is and keep clipped actors drawn, frozen in their last pose. That's built now (section 9). VR builds drop `startClipped`'s draw disconnect request and `endClipped`'s matching reconnect, and leave everything else (scene, sensors, effects) to the game. Since milestone 4 a frozen actor is drawn from a cache of one of its own frames, so it costs no vertex shading while it stays frozen (section 9).
-- 2026-11-25: the user reversed that. After wearing it, frozen enemies were "very obvious and jarring", and they asked for everything shown to move. The judge is widened now: its range tests also say "in range" within the play area's outer fade radius around the camera's target, plus a margin (section 11, "The play area"). So enemies and platforms wake earlier than the game would wake them, on purpose, and the frozen path is off by default.
+- What it would take for presentation only. Widening the judge itself (a bigger far distance, a wider frustum, or the capture camera put into the judge) is a logic change: clipped actors mostly don't move, so enemies and platforms further out would start moving earlier, the same as a ~2,000-unit activation radius getting bigger. I picked the presentation-only route (2026-11-24): keep the judge as it is and keep clipped actors drawn, frozen in their last pose. That's built now (section 9). VR builds drop `startClipped`'s draw disconnect request and `endClipped`'s matching reconnect, and leave everything else (scene, sensors, effects) to the game. Since milestone 4 a frozen actor is drawn from a cache of one of its own frames, so it costs no vertex shading while it stays frozen (section 9).
+- 2026-11-25: I reversed that. In the headset, frozen enemies were "very obvious and jarring", so now everything shown moves. The judge is widened now: its range tests also say "in range" within the play area's outer fade radius around the camera's target, plus a margin (section 11, "The play area"). So enemies and platforms wake earlier than the game would wake them, on purpose, and the frozen path is off by default.
 - Actors that start clipped didn't need a pose calculation in 1-1. No kept actor's draw sits at the origin, and the far coins, blocks, Goombas and platforms in the captures are in their resting poses (section 9). They seem to be posed once when they're placed, before the judge first runs. Other courses could still have an actor that isn't.
 - Inside the patch: it touches no culling code (`alon/research/build_glove_scale_candidate.py:178` is only a risk note).
 - In the runtime: the triangle path drops back faces by screen-space winding before upload (`cw/video/gpu/gpu.cpp:1376-1385`, plus the port's visible-part variant in `tools/prepare_runtime.py`). Seen from another eye that test is wrong, so the replay has to redo the cull on the GPU after the eye transform, and the CPU cull has to be skipped for captured draws.
@@ -74,7 +74,7 @@ Per-eye 3D rendering doesn't need a rewrite. Every triangle reaches the host GPU
 - Logic: 30 Hz (`root_entry` gate). Render: 60 guest frames a second with blended camera and skeletons.
 - Clockwork's own interpolation (`cw/video/gpu/gpu.cpp:874-1040`) works in clip space. It matches draws across frames by a key (target, texture, triangle count, pipeline, shader entry), picks the nearest centroid among equal keys, matches triangles by their index before culling, lerps per vertex, and treats big screen jumps as cuts. The port's coherent variant (`src/transform_coherent_gpu.inc`, `tools/prepare_runtime.py` `transform_coherent_draws`) keeps stencil shadow volumes and solid geometry in the same phase. Both are off while the 60 fps patch drives frames.
 - For VR, clip-space lerping is only right while the camera is fixed. Interpolation has to happen in table space: undo each frame's own `P⁻¹ V⁻¹`, then lerp. The matching machinery (keys, `tri_ids`, centroid tiebreak, jump cut) can be reused as is.
-- Guest frames come at 60 Hz, so headset frames at 90 or 120 Hz fall between two retained guest frames. A display-time scheduler picks the pair and t (playbook `architecture-and-timing.md`, the F-Zero X scheduler). The head pose is applied per headset frame, so head motion never waits on the game.
+- Guest frames come at 60 Hz, so headset frames at 90 or 120 Hz fall between two retained guest frames. A display-time scheduler picks the pair and t (the same scheduler I used in the F-Zero X port). The head pose is applied per headset frame, so head motion never waits on the game.
 
 ## 4. Proposal
 
@@ -88,7 +88,7 @@ Per-eye 3D rendering doesn't need a rewrite. Every triangle reaches the host GPU
    - stencil shadow volume: already detected in `transform_shadows`
    - sky: a camera-centred draw, found by its key or its depth range
    - bottom screen: 320-row target
-3. Replay per eye at headset rate. World draws get `pos' = E · pos` in a replay vertex shader, with `E = P_eye · V_eye · T_table · V_cap⁻¹ · P_cap⁻¹`, one matrix per eye per P group. Back-face culling happens on the GPU after `E`. Depth uses a normal Vulkan range with a per-eye near plane, and anything computed from z/w (fog) gets remapped (playbook `stereo-and-rendering.md`).
+3. Replay per eye at headset rate. World draws get `pos' = E · pos` in a replay vertex shader, with `E = P_eye · V_eye · T_table · V_cap⁻¹ · P_cap⁻¹`, one matrix per eye per P group. Back-face culling happens on the GPU after `E`. Depth uses a normal Vulkan range with a per-eye near plane, and anything computed from z/w (fog) gets remapped.
    - Render-to-texture passes are replayed once per guest frame, untouched. Their output is eye-independent.
    - Stencil shadow volumes are geometry and take the same `E`.
    - The sky is drawn from the head's centre at infinity.
@@ -113,7 +113,7 @@ The game's right-eye pass is still useful as a free correctness check. Replay th
 ### 4.3 HUD and menus
 
 - Course HUD (coins, timer, score, lives, plus the port's Star Medal and reserve row from `src/course_hud_gpu.inc`): the game's own HUD sprites float over the table's far edge in a few small groups, at its depth, facing you. No monitor, no backing. Built in section 11, "The floating HUD".
-- Menus, the world map, cutscenes and the title: mono, on a flat panel in front of the table (the playbook's `StereoWanted` rule), with a one-shot log line naming why a scene went flat.
+- Menus, the world map, cutscenes and the title: mono, on a flat panel in front of the table (the `StereoWanted` rule from my other ports), with a one-shot log line naming why a scene went flat.
 
 ### 4.4 The touch screen: three options
 
@@ -127,16 +127,16 @@ C. No permanent screen. The panel appears only when the game needs touch: a paus
 
 Decided (2026-11-24): C, with A as a toggle. The touch panel shows only when the game needs touch; a setting moves it onto the left controller instead. The gameplay information the bottom screen carries during a course (reserve item, coins, lives, Star Medals and the like) moves up onto a floating HUD in the play space, so nothing needs a glance down in play.
 
-My lean is C with A as the fallback toggle, but this is the user's call.
+My lean is C with A as the fallback toggle, but it's a taste call.
 
 ### 4.5 Build order
 
 1. Desktop capture and replay with no headset. Done for 1-1 on 2026-11-24, except the right-eye diff (no right-eye pass, section 1). Numbers and how to run it are in section 6.
-2. Capture camera in the patch hook. Done on 2026-11-24 (section 7): logic is unchanged with it, level geometry isn't culled by view, and actors are clipped per actor in logic (section 2). Clipped actors now stay drawn and frozen (section 9), the user's pick over widening activation.
+2. Capture camera in the patch hook. Done on 2026-11-24 (section 7): logic is unchanged with it, level geometry isn't culled by view, and actors are clipped per actor in logic (section 2). Clipped actors now stay drawn and frozen (section 9), my pick over widening activation.
 3. Table-space interpolation with the scheduler, measured at 120 Hz with a synthetic head path: per-frame step evenness, matched and jumped counts.
 4. aarch64 Frame build (see [STEAM_FRAME.md](STEAM_FRAME.md)) and flat performance in a course.
 5. OpenXR on the Frame: SDL_GPU on the runtime's Vulkan device, per-eye replay into swapchain images, table anchor and recentre.
-6. HUD panel, mono scenes, the touch screen option the user picks.
+6. HUD panel, mono scenes, the touch screen option I pick.
 
 Hard pieces, roughly in order of risk: CPU vertex shading speed on the Frame without the x86 JIT; culling inside game code; SDL_GPU and OpenXR; draw matching for interpolation when the capture camera itself moves.
 
@@ -201,20 +201,20 @@ LOD: the capture camera picked the same draws as the game camera, so no lower LO
 
 ## 8. Open questions
 
-- Frozen actors that move anyway (section 9). A few actors keep going while clipped: the Cheep Cheeps on loop rails, the birds, some coins. The cache leaves them to the game, so they still cost shading. Freezing them too would save that, but they'd jump to where the game has them when they wake (up to 1,100 units for a Cheep Cheep). Which way to go is a call for the user once it's wearable.
-- Animation in place on frozen actors (coins turning, flags waving, grass swaying) stops in the cache, where the game would keep it going while drawing them live. It matches the rest of the frozen table (Goombas standing still), but it's a look the user hasn't seen yet.
+- Frozen actors that move anyway (section 9). A few actors keep going while clipped: the Cheep Cheeps on loop rails, the birds, some coins. The cache leaves them to the game, so they still cost shading. Freezing them too would save that, but they'd jump to where the game has them when they wake (up to 1,100 units for a Cheep Cheep). Which way to go is a call to make once I can see it in the headset.
+- Animation in place on frozen actors (coins turning, flags waving, grass swaying) stops in the cache, where the game would keep it going while drawing them live. It matches the rest of the frozen table (Goombas standing still), but it's a look I haven't seen in the headset yet.
 - The cache in other courses. It relies on `0x32fcec` being the actor model draw and on P in `c86..c89` (it leaves an actor to the game when a draw has no P there). Both are likely game-wide, and neither is checked outside 1-1.
 - What the cache's own work costs. With it, shading is back to the plain course's, but command processing is still 1 to 3 ms a guest frame over plain (draw setup 8 to 11 ms), and guest frames are 7 to 14% down. I haven't profiled where it goes: the span lookup and lock on every draw, the inserts (about 260 `DrawRec`s a run) and the checks are the candidates. It also holds every cached triangle twice, in a GPU buffer and in RAM for the checks and captures: about 370k vertices of 96 bytes in 1-1, so 35 MB each. That matters more on the Frame.
 - Lighting on cached actors keeps the `view` and `quat` of the frame they were cached from, so their specular follows that camera, not the current one. The same is true of every replayed draw seen from another eye (section 4.2), so it'll matter about as much.
 
 - Why the game draws no right eye in the port. Setting the shared page's slider state wasn't enough. What I found so far: the eye draw is `0x162e34` with the eye in `r1`, reached as two virtual methods, the left one through `0x163b84` and the right one at `0x162e2c` (`r1 = 1`, in the vtable at `0x3cb11c`). They hang off sead's `Right*Draw` layers, which a framework setter at `0x2df9f8` (virtual, vtable entry at `0x3da104`) switches between display mode 3 and 0. So the right pass runs only when sead thinks stereo output is on. Next, find who calls that setter and what it reads. Without a right pass, the right-eye check has to call the stereo camera setup `0x265b90` directly.
-- Whether frozen actors look right once worn: far enemies stand still until you get near. The user chose to try it and see.
+- Whether frozen actors look right in the headset: far enemies stand still until you get near. I chose to try it and see.
 - Other courses may have actors that need a pose before their first draw, or that use clipping to hide something on purpose. 1-1 has neither as far as the captures show, but it does draw an off-course area (a dark slab with a chequered object, south-west of the course in the top-down views) that's normally out of range and never seen.
 - Whether other courses cull level geometry by view. 1-1 doesn't.
 - What does `0x265b90` do with its separation arguments?
 - Vertex shading time per course frame on the Frame with the interpreter.
 - SDL_GPU and OpenXR: patch SDL's Vulkan backend, or run a separate Vulkan device with shared images.
-- Table scale and anchor feel. These are taste calls for the user once a build is wearable.
+- Table scale and anchor feel. These are taste calls I'll make in the headset.
 - Scripted presses that didn't leave the title in WSL: single taps are seen only about half the time by the 30 Hz logic and long holds not at all; two 1-frame taps 3 frames apart work (`tools/vr_capture.sh`). Not rechecked in WSL.
 
 ## 9. Frozen clipped actors (milestones 3 and 4)
@@ -369,7 +369,7 @@ Every world draw, translucent ones included, gets the four sides, the floor and 
 
 ### The play area: a fade instead of the table's cut (2026-11-25)
 
-After wearing the square table the user asked for a bigger playfield, above all one that doesn't cut off the ground below Mario when he's up high, and for everything that's drawn to move: "If you're going to restrict how much of the playfield is shown, you might as well have all the enemies on-screen moving." They picked no cut at the sides: the level runs on past the table and fades out with distance. That replaces the square, its floor and ceiling cuts and the dark base, and it reverses the 2026-11-24 choice to keep the judge and freeze clipped actors (section 2 and section 9).
+After trying the square table I wanted a bigger playfield, above all one that doesn't cut off the ground below Mario when he's up high, and everything that's drawn to move: "If you're going to restrict how much of the playfield is shown, you might as well have all the enemies on-screen moving." So no cut at the sides: the level runs on past the table and fades out with distance. That replaces the square, its floor and ceiling cuts and the dark base, and it reverses the 2026-11-24 choice to keep the judge and freeze clipped actors (section 2 and section 9).
 
 What it is now (`src/vr_xr.cpp`, `src/vr_live_gpu.inc`, `src/vr_fade.hlsl`):
 
@@ -409,7 +409,7 @@ The frozen path is off by default now (`SM3DL_VR_FROZEN=1` brings it back for co
 
 ### Wider, and courses with no sky (2026-11-25)
 
-After wearing it the user said 1-2 had no edge fade, and asked for a wider play area for more draw distance.
+In the headset 1-2 had no edge fade, and I wanted a wider play area for more draw distance.
 
 1-2 starts in stone halls: no sky dome, no backdrop. Its dumps log `0 sky` draws, and the eye pass only turned the fade on when the frame had a sky to fade into, so the perf lines said `faded=0` and what showed at the edge was the hexagon's hard cut, the side walls and the dark block under the floor sliced off on straight lines (run `b1`). The fade now runs whenever the play area does. With no dome, the picture it fades into is just the sky fill, the average of the game's own top row, which in 1-2 is the dark blue of the walls. That's already what the eye shows around the level there, so the level fades into its own surroundings, and there's no gradient for a flat colour to band against. I didn't add a separate colour for interiors: the fill follows the game's view, so a course that goes from halls to open sky gets the dome as soon as one is drawn. Only 1-1 and 1-2 are open in the save I had, so World 1's castle isn't checked; 1-2 is the no-sky case.
 
@@ -508,7 +508,7 @@ How it was measured: the headset was in standby in every run, so the eyes ran at
 | Headset thread CPU | about 2.0 to 2.2 ms for each new frame (its bounds, world positions, upload and the 0.4 to 0.6 ms pairing) and about 1 ms to record the eyes; at 90 Hz with 60 frames a second that's about 3 ms on two eye frames in three and 1 ms on the third, against 11.1 | `run4`, `run6`, `ingest=` and `record=` |
 | GPU per eye at 1728 | `run4` standing 3.28 ms off, 3.17 on, running 2.58 off, 2.61 on; `run6` standing 2.98 and 2.98, running 2.54 and 2.78. Standby clocks, so pass times rather than 90 Hz figures; the blend costs between nothing and a quarter of a millisecond an eye while things move | `run4`, `run6` traces |
 
-What's left: real 90 Hz numbers need the headset worn. The blend is linear, so a jump's top is a little flatter than the game's curve between two frames, which at 60 frames a second is under a unit. HUD, sky and the theatre aren't blended, and the cached frozen actors (`SM3DL_VR_FROZEN=1`) aren't either.
+What's left: real 90 Hz numbers need a run with the headset on. The blend is linear, so a jump's top is a little flatter than the game's curve between two frames, which at 60 frames a second is under a unit. HUD, sky and the theatre aren't blended, and the cached frozen actors (`SM3DL_VR_FROZEN=1`) aren't either.
 
 2026-11-25: 60 again, after a CPU profile per thread (STEAM_FRAME.md, "Speed path: where the CPU goes in VR, and the big core"). The command lists and the game's own code form one serial chain on two guest threads, and that chain is what limits logic, not the vertex lanes. With the lists held on the Frame's Cortex-X4, 60 game frames in 1-1 went from 45 to 46 dispatches and 23 logic updates a second to 52 to 54 and 26 to 27 standing, and 48.5 to 53 and 24 to 26.5 running. Still short of 29.9, so `game_frames` stays 30. At 30 the same change takes the command lists from about 555 to about 455 ms a second standing, so there's more room for the play area. `SM3DL_VR_GAME_FRAMES_FILE` (diagnostic runs) switches to 60 while that file exists.
 
@@ -554,7 +554,7 @@ Where it sat until 2026-11-25 (it's in front of the level now, next section):
 
 ### The HUD in front (2026-11-25)
 
-After wearing the play area the user said the HUD "should be seen between you and the play space, not behind it, because it gets frequently covered that way", that it "has clipped background elements that should be made transparent", and that there was no way to use the reserve item.
+After trying the play area I had three problems with the HUD. It "should be seen between you and the play space, not behind it, because it gets frequently covered that way", it "has clipped background elements that should be made transparent", and there was no way to use the reserve item.
 
 Where it is now (`vr_xr.cpp`, render_eyes, and `vr_live_eye` in `src/vr_live_gpu.inc`):
 
@@ -573,12 +573,12 @@ The reserve item button. D-pad Up was bound on the Frame profile (the runtime ac
 | Both eyes, yaw 0 and plus or minus 30 | All three groups whole and on the same row in both eyes, the right eye's about 116 pixels left of the left's (they're at 0.6 m, the level further) | `a2/crops/*_hud.png`, `yaw0_eye1_hud_box2.png` |
 | Lean and above | Leaning in, the groups are at the top of the view, clear of Mario. From straight above they're edge-on and nothing of the level is hidden | `a2/lean_above_b1_a2.png` |
 | The reserve slot's key | The first key (radius 74, colour only) left a doubled grey outline around the empty slot and would have cleared every white part of an item. Replaced on 2026-11-25 by the radius 54 copy with the connected key above | `a2/slot_both.png` (b1 on top), `r6/vr-hudfront/k/` |
-| Reserve tap | `pad-up` 24 of 24 ready in both runs. The new binding: the Frame profile took all 20 suggestions (bumpers included). Nobody pressed the bumper, and I couldn't get an item into the box, so the drop itself is for the wear test | `vr-lines.txt` |
+| Reserve tap | `pad-up` 24 of 24 ready in both runs. The new binding: the Frame profile took all 20 suggestions (bumpers included). Nobody pressed the bumper, and I couldn't get an item into the box, so the drop itself still needs a check in the headset | `vr-lines.txt` |
 | Cost | Fade pass, where the HUD now draws: 0.20 to 0.22 ms standing, 0.22 to 0.24 running. The level pass, which lost the HUD's quads, went from 2.48 to 2.61 and 2.71 to 2.93 between the two runs, which I read as run-to-run spread. Per eye 2.68 to 2.84 ms standing, 2.92 to 3.16 running. Both runs had the headset in standby at about 9 Hz, so these are pass times, not 90 Hz figures. Logic held 29.9 updates a second | `trace-*.json.gz` |
 
 ### The theatre: 3D scenes that aren't play (2026-11-25)
 
-After wearing it the user said the world map was janky and that cinematics should play on a 3D theatre screen instead of as the table. Until now every frame with a camera and 20 or more world draws went to the table, so the title screen and the world map were drawn as a miniature anchored to whatever their camera did.
+In the headset the world map was janky, and cinematics should play on a 3D theatre screen instead of as the table. Until now every frame with a camera and 20 or more world draws went to the table, so the title screen and the world map were drawn as a miniature anchored to whatever their camera did.
 
 What the map looked like on the table (run `r1`, `maptab1..3`): the map has no sky dome, only a green clear colour, so the room filled with flat green, and the map itself was a thin checkerboard strip about 1.4 m across with Mario, the level nodes and the signs a few millimetres tall. Its labels (W1-1, the lives) are overlay draws, so they were left off. Nothing was broken in the replay; it's a scene laid out for one fixed side-on camera, and as a miniature it has nothing to show. On the theatre it's the game's own picture, labels and background included, with depth. I didn't build a steady miniature of the map: it would still lose the labels and the background, and it's one camera shot by design.
 
@@ -587,7 +587,7 @@ How it works (`src/vr_xr.cpp` render_eyes, `vr_live_theatre` in `src/vr_live_gpu
 - Each game frame is flat (no camera, or under 20 world draws: menus, the course card), play (the table), or a 3D scene that isn't play (the theatre). The view changes after three game frames of the same answer (ten for flat, as before). Every change goes black for 0.25 s and fades in over 0.35 s, drawn over each eye last.
 - The screen is 3.6 m wide (5:3, the top screen's shape) at 3 m, straight ahead at eye height in the play space: about 62 by 39 degrees from the seat. The rest of the eye is the flat panels' dark grey.
 - Each eye gets its own 800x480 picture, replayed from the newest game frame: every kind of draw in frame order (world, sky, backdrop, the shadow volumes and quads, overlay and 2D), turned upright as the HUD atlas is. World, sky and backdrop draws go through `E = S R P T P^-1`: the draw's own P (kept per draw now), an eye offset T in the game's view space, the quarter turn R, and a sideways shift S of the picture. The 2D draws, the overlay draws (counters, the game's own fades) and the shadow quads stay on the screen plane, so the game's fades and HUD show as the game drew them.
-- The pair: far away the two pictures are `cinema_separation` (64 mm) apart on the screen, so the horizon looks far away; T brings them together at half the game camera's distance to its target (eased over 0.5 s through cuts). So Mario and nearly everything else sit behind the screen, as the playbook asks (positive parallax only). On the map that's 375 units, on the title 4,750.
+- The pair: far away the two pictures are `cinema_separation` (64 mm) apart on the screen, so the horizon looks far away; T brings them together at half the game camera's distance to its target (eased over 0.5 s through cuts). So Mario and nearly everything else sit behind the screen (positive parallax only). On the map that's 375 units, on the title 4,750.
 - The sign: my first version moved the left eye's points toward the picture's +x, and the right picture came out 14 px left of the left one at the horizon, which puts the scene in front of the screen (`r1` dumps). The pair is swapped against the replay's NDC x now.
 - Why not the game's own stereo: the second eye iteration (the 3D slider path) doesn't run in this port (section 1), and if it did it would be a second guest draw pass on the CPU, which already sets the 30 Hz budget. The replayed pair costs nothing on the guest side.
 
