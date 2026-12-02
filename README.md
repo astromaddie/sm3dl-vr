@@ -25,11 +25,19 @@ The regular PC build from upstream still works too, on Windows x64 and Linux x86
 
 - Your own decrypted European ROM of Super Mario 3D Land (`CTR-P-AREP`, in `.3ds`, `.cci` or `.cxi` format). The build checks it. No ROM or game data is in this repo.
 - For the Frame build, a Windows or Linux x86-64 PC with WSL (or Linux) to build on. The Rust tools that unpack and recompile the game only run on x86-64.
-- A Steam Frame in developer mode that you can reach over SSH.
+- A Steam Frame that you can reach over SSH.
 
 ## Building and installing
 
-The short version, from WSL on the build PC:
+The easy way is the release ZIP. Unzip it on the build PC and run, from WSL or Linux:
+
+```bash
+./build-sm3dl-vr.sh "YourRom.3ds" --frame steamos@frame.local
+```
+
+It offers to apt install any build tools you're missing, fetches the pinned pieces, builds the game from your ROM and adds "Super Mario 3D Land VR" to the Frame's library as a normal entry. Steam on the headset restarts once while it does that. The same two scripts are in `tools/steam_frame/` (`build-sm3dl-vr.sh` and `install-sm3dl-vr.sh`), and `package_release.sh` makes the ZIP.
+
+The manual way, from WSL on the build PC:
 
 ```bash
 SM3DL_FRAME_VR=1 bash tools/steam_frame/build.sh --cartridge "YourRom.3ds" ~/build/sm3dl-frame
@@ -71,7 +79,7 @@ Changes you make with the right stick are saved to `vr.ini`.
 - In VR the game draws 30 frames a second instead of 60. Drawing all 60 slowed the game down.
 - The command thread has little spare time in busy scenes, because every actor in the drawn area stays awake. Widening the play area makes it worse.
 - Only the European ROM is supported.
-- The Frame build is a cross build with no automated install step beyond `frame.sh`, and it assumes the setup described in the docs.
+- The Frame build is a cross build, so you need an x86-64 Linux PC or WSL to make it, and the first build takes a while.
 
 ## Support
 
