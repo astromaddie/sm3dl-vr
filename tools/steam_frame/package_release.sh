@@ -14,9 +14,11 @@ version="${1:?usage: package_release.sh VERSION}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$root/build/release"
 stem="SM3DLVR-v$version-SteamFrame"
+# The release files are the committed ones, with LF line ends. The clean check
+# reads a CRLF checkout (Windows, seen from WSL) and an LF one alike.
 git_() { git -c core.autocrlf=false -c safe.directory='*' -C "$root" "$@"; }
 
-[[ -z "$(git_ status --porcelain)" ]] || {
+[[ -z "$(git -c core.autocrlf=true -c safe.directory='*' -C "$root" status --porcelain)" ]] || {
     echo "the tree has uncommitted changes: commit first, so the release says what it was built from" >&2; exit 1; }
 commit="$(git_ rev-parse HEAD)"
 
@@ -69,7 +71,7 @@ with zipfile.ZipFile(os.path.join(out, stem + "-install.zip"), "w", zipfile.ZIP_
         for name in sorted(names):
             path = os.path.join(directory, name)
             info = zipfile.ZipInfo(os.path.relpath(path, out), (2026, 1, 1, 0, 0, 0))
-            info.external_attr = (0o100755 if os.access(path, os.X_OK) else 0o100644) << 16
+            info.external_attr = (0o100755 if name.endswith(".sh") else 0o100644) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(info, open(path, "rb").read())
 EOF
