@@ -4,7 +4,7 @@ This is a VR port of Super Mario 3D Land (Nintendo 3DS, 2011) for the Valve Stea
 
 ## Install
 
-Grab `SM3DLVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sm3dl-vr/releases/latest). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your ROM. You need your own decrypted European ROM (`CTR-P-AREP`, as `.3ds`, `.cci` or `.cxi`), an x86-64 Linux PC or WSL with about 6 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
+Grab `SM3DLVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sm3dl-vr/releases). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your ROM. You need your own decrypted European ROM (`CTR-P-AREP`, as `.3ds`, `.cci` or `.cxi`), an x86-64 Linux PC or WSL with about 6 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
 
 ```bash
 ./build-sm3dl-vr.sh "YourRom.3ds" --frame steamos@frame.local
