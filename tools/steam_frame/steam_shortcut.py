@@ -119,16 +119,36 @@ def shortcut_appid(exe_quoted, name):
 
 # ---- text VDF (config.vdf: the compatibility tool) -----------------------------
 
+def without_mapping(text, appid):
+    """config.vdf without this app id's entry in CompatToolMapping. Steam keeps other blocks
+    under the same app id elsewhere in the file (SizeOnDisk, ShaderCacheSize), so the change
+    stays inside CompatToolMapping, found by brace depth."""
+    m = re.search(r'\n\t*"CompatToolMapping"\n\t*\{\n', text)
+    if not m:
+        return text
+    depth, i = 1, m.end()
+    while depth:
+        c = text[i]
+        if c == '"':
+            i = text.index('"', i + 1)
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        i += 1
+    a, b = m.end(), i - 1
+    inner = re.sub(r'\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}\n' % appid, "", text[a:b], count=1)
+    return text[:a] + inner + text[b:]
+
+
 def set_compat(appid, tool):
     path = os.path.join(STEAM, "config/config.vdf")
     text = open(path).read()
     shutil.copyfile(path, path + ".stargate-backup")
-    m = re.search(r'(\n(\t*)"CompatToolMapping"\n\t*\{\n)', text)
-    if not m:
+    if not re.search(r'\n\t*"CompatToolMapping"\n\t*\{\n', text):
         raise SystemExit("config.vdf has no CompatToolMapping")
-    tabs = m.group(2) + "\t"
     # (replace a mapping already there for this id)
-    text = re.sub(r'\n\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}' % appid, "", text, count=1)
+    text = without_mapping(text, appid)
     m = re.search(r'(\n(\t*)"CompatToolMapping"\n\t*\{\n)', text)
     block = ('%s"%d"\n%s{\n%s\t"name"\t\t"%s"\n%s\t"config"\t\t""\n%s\t"priority"\t\t"250"\n%s}\n'
              % (tabs, appid, tabs, tabs, tool, tabs, tabs, tabs))
@@ -140,7 +160,7 @@ def set_compat(appid, tool):
 def remove_compat(appid):
     path = os.path.join(STEAM, "config/config.vdf")
     text = open(path).read()
-    new = re.sub(r'\n\t*"%d"\n\t*\{\n(?:\t*"[^"]*"\t+"[^"]*"\n)*\t*\}' % appid, "", text, count=1)
+    new = without_mapping(text, appid)
     if new != text:
         shutil.copyfile(path, path + ".stargate-backup")
         open(path + ".tmp", "w").write(new)
@@ -189,7 +209,7 @@ def set_steamvr(appid, refresh, eye):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         json.dump(settings, open(path + ".tmp", "w"), indent=3)
         os.replace(path + ".tmp", path)
-    print("SteamVR: %s at %s Hz, %s pixels an eye" % (key, refresh, eye))
+    print("SteamVR: %s at %s Hz%s" % (key, refresh, "" if eye is None else ", %s pixels an eye" % eye))
 
 
 def clear_steamvr(appid):
