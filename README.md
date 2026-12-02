@@ -2,6 +2,16 @@
 
 This is a VR port of Super Mario 3D Land (Nintendo 3DS, 2011) for the Valve Steam Frame. It's a personal project, shared in case it's useful to someone else.
 
+## Install
+
+Grab `SM3DLVR-v0.1.0-SteamFrame-install.zip` from the [latest release](https://github.com/astromaddie/sm3dl-vr/releases/latest). It's experimental. The zip has the source and two scripts, not the game: the script builds the game from your ROM. You need your own decrypted European ROM (`CTR-P-AREP`, as `.3ds`, `.cci` or `.cxi`), an x86-64 Linux PC or WSL with about 6 GB free, and SSH access to your Frame. Unzip it on the PC and run this from WSL or Linux:
+
+```bash
+./build-sm3dl-vr.sh "YourRom.3ds" --frame steamos@frame.local
+```
+
+It builds the game on the PC (about 20 minutes on mine), copies it to the Frame and adds Super Mario 3D Land VR to your Steam library at 90 Hz. The release notes have the rest.
+
 The level and Mario sit on a miniature table in front of you. Each eye gets a real 3D render from your head pose, so you can lean in and look around the course. Game logic stays at the original 30 Hz and the headset runs at 90 Hz.
 
 ## What it's built on
@@ -27,15 +37,9 @@ The regular PC build from upstream still works too, on Windows x64 and Linux x86
 - For the Frame build, a Windows or Linux x86-64 PC with WSL (or Linux) to build on. The Rust tools that unpack and recompile the game only run on x86-64.
 - A Steam Frame that you can reach over SSH.
 
-## Building and installing
+## Building by hand
 
-The easy way is the release ZIP. Unzip it on the build PC and run, from WSL or Linux:
-
-```bash
-./build-sm3dl-vr.sh "YourRom.3ds" --frame steamos@frame.local
-```
-
-It offers to apt install any build tools you're missing, fetches the pinned pieces, builds the game from your ROM and adds "Super Mario 3D Land VR" to the Frame's library as a normal entry. Steam on the headset restarts once while it does that. The same two scripts are in `tools/steam_frame/` (`build-sm3dl-vr.sh` and `install-sm3dl-vr.sh`), and `package_release.sh` makes the ZIP.
+The release ZIP above does all of this. It offers to apt install any build tools you're missing, fetches the pinned pieces, builds the game from your ROM and adds "Super Mario 3D Land VR" to the Frame's library as a normal entry. Steam on the headset restarts once while it does that. The same two scripts are in `tools/steam_frame/` (`build-sm3dl-vr.sh` and `install-sm3dl-vr.sh`), and `package_release.sh` makes the ZIP.
 
 The manual way, from WSL on the build PC:
 
@@ -83,7 +87,7 @@ Changes you make with the right stick are saved to `vr.ini`.
 
 ## Support
 
-I made this for myself, so I'm not promising support, releases or fixes. Issues and pull requests are welcome, but I might not get to them.
+I made this for myself, so I'm not promising support or fixes. Issues and pull requests are welcome, but I might not get to them.
 
 ## License
 
