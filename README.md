@@ -1,97 +1,82 @@
-# Super Mario 3D Land recompiled
+# Super Mario 3D Land VR
 
-An experimental native Windows x64 and Linux x86-64 port of Super Mario 3D Land. It recompiles the European game's ARM code and reads the assets from a local ROM.
+This is a VR port of Super Mario 3D Land (Nintendo 3DS, 2011) for the Valve Steam Frame. It's a personal project, shared in case it's useful to someone else.
 
-## Current features
+The level and Mario sit on a miniature table in front of you. Each eye gets a real 3D render from your head pose, so you can lean in and look around the course. Game logic stays at the original 30 Hz and the headset runs at 90 Hz.
 
-- Native Windows x64 and Linux x86-64 executables built from the supported European ROM.
-- Original 30 Hz gameplay, with native ARM rendering targeting 60 FPS on the upper screen and a short Vulkan presentation queue.
-- 1×, 2×, and 4× upscaling with a saved selection. Use the **Upscaling** menu on Windows or **F4** on Linux.
-- Optional [1080p texture pack by Henriko Magnifico](https://www.henrikomagnifico.com/super-mario-3d-land-hd). The graphical builders download and install it during the build when **Install HD textures** is checked. The option starts checked. With Vulkan, click **HD** on Windows or use **Ctrl+F10** on Linux to switch textures while playing.
-- Original (5:3), 16:9, and experimental 21:9 aspect ratios. Use **F7** or the localized **Aspect ratio** menu on Windows. The selected format is saved between launches.
-- Maximizing **16:9 Widescreen** extends the 3D view to fill the wider window while keeping the title bar and menus visible. **F11** switches to exact 16:9 fullscreen without bars on a 16:9 display, without stretching the image.
-- **Widescreen** or **F9** enlarges the upper screen. During a course, Vulkan displays the three Star Medals, reserve item and lives between the coin counter and timer, with the course label in the bottom-right corner. Use **R3** or **Tab** to switch between these indicators and the touchscreen inset.
-- In Widescreen with the touchscreen hidden, the pause buttons and confirmation dialogs appear in the center. The HD pack also sharpens the English and French pause labels.
-- Controller and keyboard support, with mouse input for the touchscreen. D-pad Up uses the reserve item during a course, even when the touchscreen is hidden.
-- Build-time selection of eight game languages, including English, French, German, Spanish, Italian, Dutch, Portuguese, and Russian.
-- Local save data with automatic backups during save formatting.
-- One-command portable Windows build that downloads its compiler, Python, and other required tools automatically.
-- One-command Linux build and a graphical Linux builder with a ROM picker, language selection, and build progress.
-- Build checks for ROM integrity, native startup, textures, display colors, controller input mapping, and screen geometry.
+## What it's built on
 
-## Future plans
+It's a fork of [Okxmir/super-mario-3d-land-recompiled](https://github.com/Okxmir/super-mario-3d-land-recompiled), a native PC port of the game. That project uses [Clockwork](https://github.com/watchmakerers/clockwork) to statically recompile the 3DS ARM code into C, and its runtime emulates the 3DS services and the PICA200 GPU. It also pulls in the 60 fps ARM patch from [AlonBorodAHub/mario-3d-land-60fps](https://github.com/AlonBorodAHub/mario-3d-land-60fps). Thanks to all of them. The original README is in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 
-- Add more features and quality-of-life improvements.
+## What the VR port does
 
-## Build and play
+- Builds for the Steam Frame as a Linux ARM64 binary, cross-compiled on a PC, with an AArch64 vertex shader JIT and NEON versions of the x86 SIMD code.
+- Replays each game frame's triangles once per eye, so you get real depth and head tracking instead of a flat screen.
+- Draws the play area as a miniature around Mario. The level fades into the sky past a set distance, and the game's shadows show in the eyes.
+- Floats the course HUD (coins, lives, Star Medals, the reserve item and the timer) in front of the play area.
+- Shows the title, the world map and other scenes that aren't play on a big theatre screen.
+- Blends motion between game frames so it looks even at the headset's rate.
+- Maps the Frame controller to the 3DS buttons. The right stick snap-turns the table, and the left grip with the right stick changes its scale and height.
+- Keeps its settings in a `vr.ini` file. [docs/VR_ARCHITECTURE.md](docs/VR_ARCHITECTURE.md) lists every key.
 
-Extract or clone this repository. Use your own decrypted European ROM (`CTR-P-AREP`) in `.3ds`, `.cci`, or `.cxi` format.
+The regular PC build from upstream still works too, on Windows x64 and Linux x86-64.
 
-### Windows x64
+## What you need
 
-Open the project folder in File Explorer, type `cmd` in the address bar, and press Enter.
+- Your own decrypted European ROM of Super Mario 3D Land (`CTR-P-AREP`, in `.3ds`, `.cci` or `.cxi` format). The build checks it. No ROM or game data is in this repo.
+- For the Frame build, a Windows or Linux x86-64 PC with WSL (or Linux) to build on. The Rust tools that unpack and recompile the game only run on x86-64.
+- A Steam Frame in developer mode that you can reach over SSH.
 
-```bat
-build.cmd -Portable -Cartridge "YourRom.3ds" -Language en
-```
+## Building and installing
 
-Open `dist/SuperMario3DLandRecompiled.exe` when the build completes. The first build downloads the tools it needs. For the eight language codes and other build options, see the [build guide](BUILD.md).
-
-### Linux x86-64
-
-Install the Linux dependencies in the [build guide](BUILD.md#linux-x86-64), open a terminal in the project folder, and run the following commands.
+The short version, from WSL on the build PC:
 
 ```bash
-bash build.sh --cartridge "YourRom.3ds" --language en
-./dist/linux-x64/SuperMario3DLandRecompiled
+SM3DL_FRAME_VR=1 bash tools/steam_frame/build.sh --cartridge "YourRom.3ds" ~/build/sm3dl-frame
+FRAME_TITLE=SM3DLFrameVR bash tools/steam_frame/frame.sh install ~/build/sm3dl-frame/package/SM3DLFrameVR
+bash tools/steam_frame/frame.sh refresh 90
 ```
 
-For the graphical builder, run `bash SuperMario3DLandBuilder`. It creates the game folder beside the selected ROM. Open it again to launch the game. Run `bash SuperMario3DLandBuilder --build-menu` to return to the setup menu.
+The package holds game files made from your ROM, so it's for your own device only. Don't share it.
 
-## Display
+The details, including the toolchain, the sysroot and how I set up the build environment, are in [docs/STEAM_FRAME.md](docs/STEAM_FRAME.md). `tools/steam_frame/frame.sh` is written for my own setup (a shared Frame with a booking script), so you'll probably want to adapt it. How the VR renderer works is in [docs/VR_ARCHITECTURE.md](docs/VR_ARCHITECTURE.md).
 
-Use the Windows **Upscaling** menu or **F4** on Linux to select 1×, 2×, or 4×. Physics and the countdown keep their original 30 Hz timing. The additional render phases come from the ARM patch, not from PC-side interpolation. Vulkan keeps a short queue so completed upper-screen renders are not lost when they arrive close together. The 60 FPS target is not a locked minimum: frame rate can dip during combat, other heavy scenes, or first-time resource loading. It does not change the touchscreen refresh rate.
+For the desktop builds, see [BUILD.md](BUILD.md).
 
-Both builders download and verify the upstream ARM patch, adapt it for the supported European revision, and recompile it locally. No USA ROM, Azahar installation, or separate patch installer is needed. The original ROM is not modified.
+## Controls
 
-With Vulkan, wider formats expand the 3D view and **F7** cycles through the three formats. The Windows **Aspect ratio** menu selects the same formats. In **16:9**, the opening cutscene fills the upper screen without its original cinematic matte. No stretching or cropping is applied. The lower touchscreen keeps its original 4:3 proportions. The fallback renderer uses the original format.
+| Frame controller | 3DS or table |
+|---|---|
+| Left stick | Circle Pad |
+| A, B | B, A (jump) |
+| X, Y | Y, X (run and grab) |
+| Left trigger | L (crouch) |
+| Right trigger or right grip | R (crouch) |
+| Left bumper | ZL |
+| Right bumper | Reserve item |
+| Menu | Start |
+| View, short press | Select |
+| View, hold for 1 s | Recentre |
+| D-pad | D-pad. Up also uses the reserve item. |
+| Right stick left or right | Snap-turn the table |
+| Left grip held, right stick left or right | Table scale |
+| Left grip held, right stick up or down | Table higher and farther, or lower and nearer |
 
-The 21:9 mode is experimental. Its wider view can reveal scenery edges or objects outside the original camera view.
+Changes you make with the right stick are saved to `vr.ini`.
 
-The aspect ratio applies to the upper game screen. Click **Widescreen** below **Original** in the **Aspect ratio** menu, or press **F9**, to show the upper screen by itself. Click the right stick (**R3**) or press **Tab** to hide the extra course indicators and show the interactive touchscreen inset in the bottom-right corner. Use **R3** or **Tab** again to hide the inset and bring back the indicators. **F9** or **Widescreen** restores the stacked layout. The layout is saved between launches, and the menu label follows the game language.
+## Known gaps
 
-The title screen, the opening cinematic, the first world map, and early gameplay in course 1-1 have been checked locally. On first launch, decline StreetPass to play offline.
+- Only course 1-1 and the title and map scenes have had real attention. Other courses might have actors that behave oddly, or level geometry that gets culled by view.
+- A new run from an empty save can stall on the title screen after the StreetPass prompt. Declining StreetPass and starting from an existing save avoids it.
+- In VR the game draws 30 frames a second instead of 60. Drawing all 60 slowed the game down.
+- The command thread has little spare time in busy scenes, because every actor in the drawn area stays awake. Widening the play area makes it worse.
+- Only the European ROM is supported.
+- The Frame build is a cross build with no automated install step beyond `frame.sh`, and it assumes the setup described in the docs.
 
-The ROM, compiled game files, and saves remain local. See [LICENSE](LICENSE) and the [third-party license notices](licenses/).
+## Support
 
-## Default controls
+I made this for myself, so I'm not promising support, releases or fixes. Issues and pull requests are welcome, but I might not get to them.
 
-Keyboard bindings are shown for QWERTY and follow physical key positions. Use an SDL-compatible controller; the face buttons are mapped by position, not by their printed letters.
+## License
 
-| Game input | Keyboard / mouse | Xbox controller | PlayStation controller |
-| --- | --- | --- | --- |
-| Move (Circle Pad) | **W / A / S / D** | Left stick | Left stick |
-| Jump (3DS B) | **J** | **A** | **Cross** |
-| Run (3DS Y) | **U** | **X** | **Square** |
-| 3DS A | **K** | **B** | **Circle** |
-| 3DS X | **I** | **Y** | **Triangle** |
-| 3DS L / R | **Q / E** | **LB / RB** | **L1 / R1** |
-| 3DS ZL / ZR input | **1 / 3** | **LT / RT** | **L2 / R2** |
-| Pause (Start) | **Enter** | **Menu** | **Options** |
-| Select | **Backspace** | **View** | **Share / Create** |
-| 3DS D-pad | **Arrow keys** | D-pad | D-pad |
-| Use the reserve item during a course | Click its slot on the touchscreen | **D-pad Up** | **D-pad Up** |
-| Touchscreen | Left mouse button on the lower screen or its inset | — | — |
-| Show or hide the touchscreen inset in Widescreen | **Tab** | **R3** (press the right stick) | **R3** (press the right stick) |
-
-| Display shortcut | Action |
-| --- | --- |
-| **F4** (Linux) / **Upscaling** menu (Windows) | Cycle or select 1×, 2× or 4× |
-| **F7** / **Aspect ratio** menu (Windows) | Cycle or select Original, 16:9 or 21:9 with Vulkan |
-| **F9** / **Widescreen** menu item (Windows) | Switch between stacked screens and the upper-screen layout |
-| **F8** | Toggle the secondary-screen inset |
-| **F6** / **F5** | Toggle the adaptive layout / cycle its layout for the current scene |
-| **F11** | Toggle fullscreen manually |
-| **Ctrl+F10** (Linux) / **HD** button (Windows) | Toggle the installed HD pack with Vulkan |
-| **F10** | Start or stop texture dumping |
-| **F12** / **Shift+F12** | Save a screenshot and diagnostics / capture a short frame sequence |
+MIT, same as upstream. See [LICENSE](LICENSE) for the project and [licenses/](licenses/) for the third-party notices (CityHash, Clockwork and Luigi's Mansion 2 Recompiled). Super Mario 3D Land belongs to Nintendo. This project doesn't include any of its code or assets.
